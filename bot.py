@@ -97,6 +97,31 @@ async def enforce_clean_menu_button():
     logger.warning("Failed to enforce MenuButtonCommands: %s", exc)
 
 
+def build_tg_support_url(handle: str) -> str:
+  clean = re.sub(r"^https?://t\.me/", "", (handle or "").strip(), flags=re.I)
+  clean = clean.lstrip("@").strip()
+  return f"https://t.me/{clean or 'ZORO_BROTHER'}"
+
+
+def build_wa_url(number: str) -> str:
+  digits = re.sub(r"\D", "", number or "")
+  if digits.startswith("0"):
+    digits = "88" + digits
+  return f"https://wa.me/{digits}" if digits else "https://wa.me/"
+
+
+def support_kb() -> InlineKeyboardMarkup:
+  tg_url = build_tg_support_url(SUPPORT_HANDLE)
+  wa_url = build_wa_url(WHATSAPP_NUMBER)
+  return InlineKeyboardMarkup(
+      inline_keyboard=[
+          [InlineKeyboardButton(text="💬 Telegram Support", url=tg_url)],
+          [InlineKeyboardButton(text="📱 WhatsApp Support", url=wa_url)],
+          [InlineKeyboardButton(text="JOIN UPDATE CHANNEL 🗣️", url=CHANNEL_URL)],
+      ]
+  )
+
+
 def update_channel_kb() -> InlineKeyboardMarkup:
   return InlineKeyboardMarkup(inline_keyboard=[[
       InlineKeyboardButton(text="JOIN UPDATE CHANNEL 🗣️", url=CHANNEL_URL),
@@ -128,29 +153,6 @@ def canon_duration(dur: str) -> str:
     n = int(m.group(1))
     return f"{n} DAY" if n == 1 else f"{n} DAYS"
   return s.upper()
-
-
-def format_unit_duration(num_val: int, unit_type: str) -> str:
-  n = max(1, int(num_val))
-  if unit_type == "HOURS":
-    return f"{n} HOUR" if n == 1 else f"{n} HOURS"
-  return f"{n} DAY" if n == 1 else f"{n} DAYS"
-
-
-def parse_multi_int_values(raw_text: str) -> list[int]:
-  return [int(t) for t in re.findall(r"\d+", raw_text or "") if int(t) > 0]
-
-
-def parse_multi_price_values(raw_text: str) -> list[float]:
-  out: list[float] = []
-  for tok in re.findall(r"\d+(?:\.\d+)?", raw_text or ""):
-    try:
-      v = float(tok)
-      if v > 0:
-        out.append(v)
-    except ValueError:
-      pass
-  return out
 
 
 def parse_clean_price(raw_val: str) -> float:
@@ -356,7 +358,7 @@ def export_full_backup_payload() -> dict:
     pay_row = cur.fetchone()
     tables["payment_settings"] = [dict(pay_row)] if pay_row else []
     return {
-        "version": "zoro404_backup_v7_fixed",
+        "version": "zoro404_backup_v8_fixed",
         "exported_at": now_str(),
         "counts": counts,
         "tables": tables,
@@ -627,14 +629,24 @@ def verify_key_ownership(
     return True, "OK"
   owner_id = int(row["owner_user_id"] or 0)
   if owner_id not in (0, int(requester_user_id)):
-    return False, "❌ এই পাসওয়ার্ডটি আপনার অ্যাকাউন্টে লক করা নেই।" if lang == "bn" else "❌ Not locked to your account."
+    return (
+        False,
+        "❌ এই পাসওয়ার্ডটি আপনার অ্যাকাউন্টে লক করা নেই।"
+        if lang == "bn"
+        else "❌ Not locked to your account.",
+    )
   return True, "OK"
 
 
 async def dolphin_reset_hwid_api(key_val: str, lang: str = "bn") -> tuple[bool, str]:
   clean_key = clean_reset_key_value(key_val)
   if not clean_key or not DOLPHIN_RESELLER_KEY:
-    return False, "❌ রিসেট API সেট করা নেই।" if lang == "bn" else "❌ Reset API not set."
+    return (
+        False,
+        "❌ রিসেট API সেট করা নেই।"
+        if lang == "bn"
+        else "❌ Reset API not set.",
+    )
   headers = {
       "User-Agent": DOLPHIN_USER_AGENT,
       "X-Reseller-Key": DOLPHIN_RESELLER_KEY,
@@ -650,14 +662,26 @@ async def dolphin_reset_hwid_api(key_val: str, lang: str = "bn") -> tuple[bool, 
   async with aiohttp.ClientSession(timeout=timeout) as session:
     for url in endpoints:
       try:
-        async with session.post(url, headers=headers, json={"key": clean_key, "password": clean_key}) as resp:
+        async with session.post(
+            url, headers=headers, json={"key": clean_key, "password": clean_key}
+        ) as resp:
           if resp.status == 404:
             continue
           if 200 <= resp.status < 300:
-            return True, "✅ পাসওয়ার্ড রিসেট সফল হয়েছে।" if lang == "bn" else "✅ Reset successful."
+            return (
+                True,
+                "✅ পাসওয়ার্ড রিসেট সফল হয়েছে।"
+                if lang == "bn"
+                else "✅ Reset successful.",
+            )
       except aiohttp.ClientError:
         continue
-  return False, "❌ পাসওয়ার্ড রিসেট করা যায়নি।" if lang == "bn" else "❌ Reset failed."
+  return (
+      False,
+      "❌ পাসওয়ার্ড রিসেট করা যায়নি।"
+      if lang == "bn"
+      else "❌ Reset failed.",
+  )
 
 
 def is_valid_trx_or_proof_text(text: str) -> tuple[bool, str, bool]:
@@ -777,7 +801,12 @@ def get_user_info(user_id: int):
   conn.close()
   if not row:
     return "User", "N/A", "bn", 0.0
-  return row["full_name"] or "User", row["username"] or "N/A", row["lang"] or "bn", float(row["total_spent"] or 0.0)
+  return (
+      row["full_name"] or "User",
+      row["username"] or "N/A",
+      row["lang"] or "bn",
+      float(row["total_spent"] or 0.0),
+  )
 
 
 def set_lang(user_id: int, lang: str):
@@ -938,7 +967,9 @@ async def cb_back_adm_panel(callback: CallbackQuery):
   if callback.from_user.id != ADMIN_ID:
     return
   admin_states.pop(ADMIN_ID, None)
-  await callback.message.edit_text("🛠 <b>PRO ADMIN CONTROL</b>", parse_mode="HTML", reply_markup=admin_panel_kb())
+  await callback.message.edit_text(
+      "🛠 <b>PRO ADMIN CONTROL</b>", parse_mode="HTML", reply_markup=admin_panel_kb()
+  )
   await callback.answer()
 
 
@@ -1114,7 +1145,10 @@ async def cb_delp(callback: CallbackQuery):
   conn.execute("DELETE FROM products WHERE id=?", (pid,))
   conn.commit()
   conn.close()
-  await callback.message.edit_text("🗑 প্রোডাক্ট ডিলিট হয়েছে।", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Back", callback_data="back_adm_panel")]]))
+  await callback.message.edit_text(
+      "🗑 প্রোডাক্ট ডিলিট হয়েছে।",
+      reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Back", callback_data="back_adm_panel")]]),
+  )
   await callback.answer()
 
 
@@ -1253,10 +1287,17 @@ async def cb_lang(callback: CallbackQuery):
 
 @dp.message(F.text.in_(["📞 সাপোর্ট", "📞 Support"]))
 async def btn_support(message: Message):
+  tg_url = build_tg_support_url(SUPPORT_HANDLE)
+  tg_label = "@" + tg_url.rsplit("/", 1)[-1]
+  wa_url = build_wa_url(WHATSAPP_NUMBER)
+  wa_label = html.escape(WHATSAPP_NUMBER)
   await message.answer(
-      f"📞 Support: <code>{SUPPORT_HANDLE}</code>\n📱 WhatsApp: <code>{WHATSAPP_NUMBER}</code>",
+      f"📞 <b>Support</b>\n"
+      f"💬 Telegram: <a href=\"{html.escape(tg_url)}\">{html.escape(tg_label)}</a>\n"
+      f"📱 WhatsApp: <a href=\"{html.escape(wa_url)}\">{wa_label}</a>",
       parse_mode="HTML",
-      reply_markup=update_channel_kb(),
+      link_preview_options=NO_PREVIEW,
+      reply_markup=support_kb(),
   )
 
 
