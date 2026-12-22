@@ -60,7 +60,64 @@ NO_PREVIEW = LinkPreviewOptions(is_disabled=True)
 DEFAULT_BKASH = "01862849299"
 DEFAULT_NAGAD = "01778879676"
 
-CATALOG_PRODUCTS = []
+DEFAULT_CATALOG_SEED = [
+    {
+        "name": "DOLPHIN PLUS",
+        "category": "ROOT",
+        "plans": [
+            ("1 DAY", 120.0, "INSTANT"),
+            ("7 DAYS", 500.0, "POPULAR"),
+            ("15 DAYS", 900.0, ""),
+            ("30 DAYS", 1500.0, "BEST VALUE"),
+        ],
+    },
+    {
+        "name": "BR MODS ROOT",
+        "category": "ROOT",
+        "plans": [
+            ("1 DAY", 50.0, ""),
+            ("7 DAYS", 220.0, ""),
+            ("15 DAYS", 420.0, ""),
+            ("30 DAYS", 700.0, ""),
+        ],
+    },
+    {
+        "name": "ANGRY ROOT",
+        "category": "ROOT",
+        "plans": [
+            ("1 DAY", 80.0, ""),
+            ("7 DAYS", 320.0, ""),
+            ("30 DAYS", 850.0, ""),
+        ],
+    },
+    {
+        "name": "NON ROOT SAFE",
+        "category": "NON_ROOT",
+        "plans": [
+            ("1 DAY", 70.0, ""),
+            ("7 DAYS", 280.0, ""),
+            ("30 DAYS", 750.0, ""),
+        ],
+    },
+    {
+        "name": "IOS VIP PANEL",
+        "category": "IOS",
+        "plans": [
+            ("1 DAY", 150.0, ""),
+            ("7 DAYS", 600.0, ""),
+            ("30 DAYS", 1600.0, ""),
+        ],
+    },
+    {
+        "name": "PC BYPASS PRO",
+        "category": "PC_LAPTOP",
+        "plans": [
+            ("1 DAY", 130.0, ""),
+            ("7 DAYS", 520.0, ""),
+            ("30 DAYS", 1350.0, ""),
+        ],
+    },
+]
 
 admin_states: dict[int, dict] = {}
 user_states: dict[int, dict] = {}
@@ -120,12 +177,6 @@ def support_kb() -> InlineKeyboardMarkup:
           [InlineKeyboardButton(text="JOIN UPDATE CHANNEL 🗣️", url=CHANNEL_URL)],
       ]
   )
-
-
-def update_channel_kb() -> InlineKeyboardMarkup:
-  return InlineKeyboardMarkup(inline_keyboard=[[
-      InlineKeyboardButton(text="JOIN UPDATE CHANNEL 🗣️", url=CHANNEL_URL),
-  ]])
 
 
 async def safe_delete_message(chat_id: int, message_id: int | None):
@@ -358,7 +409,7 @@ def export_full_backup_payload() -> dict:
     pay_row = cur.fetchone()
     tables["payment_settings"] = [dict(pay_row)] if pay_row else []
     return {
-        "version": "zoro404_backup_v8_fixed",
+        "version": "zoro404_backup_v10_exact",
         "exported_at": now_str(),
         "counts": counts,
         "tables": tables,
@@ -368,6 +419,7 @@ def export_full_backup_payload() -> dict:
 
 
 def import_full_backup_payload(payload: dict) -> dict[str, int]:
+  """Exact restore: replaces DB tables with whatever is inside the JSON backup."""
   if not isinstance(payload, dict) or not isinstance(
       payload.get("tables"), dict
   ):
@@ -384,6 +436,10 @@ def import_full_backup_payload(payload: dict) -> dict[str, int]:
   }
   try:
     cur.execute("BEGIN IMMEDIATE")
+    # Clear existing snapshot tables so backup state is restored verbatim
+    for tbl in ("key_ownership", "orders", "plans", "products", "users"):
+      cur.execute(f"DELETE FROM {tbl}")
+
     for p in tables.get("products", []):
       pname = (p.get("name") or "").strip()
       if not pname:
@@ -391,10 +447,7 @@ def import_full_backup_payload(payload: dict) -> dict[str, int]:
       cat = (p.get("category") or "ALL").strip().upper()
       if p.get("id") is not None:
         cur.execute(
-            """
-            INSERT INTO products (id, name, category) VALUES (?, ?, ?)
-            ON CONFLICT(id) DO UPDATE SET name = excluded.name, category = excluded.category
-            """,
+            "INSERT INTO products (id, name, category) VALUES (?, ?, ?)",
             (int(p["id"]), pname, cat),
         )
       else:
@@ -417,9 +470,6 @@ def import_full_backup_payload(payload: dict) -> dict[str, int]:
             """
             INSERT INTO plans (id, product_id, duration, price, stock, bonus)
             VALUES (?, ?, ?, ?, ?, ?)
-            ON CONFLICT(id) DO UPDATE SET
-                duration = excluded.duration, price = excluded.price,
-                stock = excluded.stock, bonus = excluded.bonus
             """,
             (
                 int(pl["id"]),
@@ -450,10 +500,6 @@ def import_full_backup_payload(payload: dict) -> dict[str, int]:
           """
           INSERT INTO users (user_id, full_name, username, lang, balance, total_spent, discount_pct, referral_count, referred_by, joined_at)
           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-          ON CONFLICT(user_id) DO UPDATE SET
-              full_name = COALESCE(NULLIF(excluded.full_name, ''), users.full_name),
-              username = COALESCE(NULLIF(excluded.username, ''), users.username),
-              total_spent = MAX(users.total_spent, excluded.total_spent)
           """,
           (
               int(u["user_id"]),
@@ -476,29 +522,25 @@ def import_full_backup_payload(payload: dict) -> dict[str, int]:
       cur.execute("SELECT id FROM plans WHERE id = ?", (int(o["plan_id"]),))
       if not cur.fetchone():
         continue
-      if o.get("id") is not None:
-        cur.execute(
-            """
-            INSERT INTO orders (id, user_id, plan_id, sender_number, trx_id, proof_photo_id, delivered_key, discount_used_pct, final_amount, status, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(id) DO UPDATE SET
-                delivered_key = COALESCE(NULLIF(excluded.delivered_key, ''), orders.delivered_key),
-                status = CASE WHEN orders.status = 'approved' THEN 'approved' ELSE excluded.status END
-            """,
-            (
-                int(o["id"]),
-                int(o["user_id"]),
-                int(o["plan_id"]),
-                o.get("sender_number") or "",
-                o.get("trx_id") or "",
-                o.get("proof_photo_id") or "",
-                o.get("delivered_key") or "",
-                float(o.get("discount_used_pct") or 0.0),
-                float(o.get("final_amount") or 0.0),
-                o.get("status") or "pending_payment",
-                o.get("created_at") or now_str(),
-            ),
-        )
+      cur.execute(
+          """
+          INSERT INTO orders (id, user_id, plan_id, sender_number, trx_id, proof_photo_id, delivered_key, discount_used_pct, final_amount, status, created_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          """,
+          (
+              int(o["id"]) if o.get("id") is not None else None,
+              int(o["user_id"]),
+              int(o["plan_id"]),
+              o.get("sender_number") or "",
+              o.get("trx_id") or "",
+              o.get("proof_photo_id") or "",
+              o.get("delivered_key") or "",
+              float(o.get("discount_used_pct") or 0.0),
+              float(o.get("final_amount") or 0.0),
+              o.get("status") or "pending_payment",
+              o.get("created_at") or now_str(),
+          ),
+      )
       restored["orders"] += 1
 
     for ko in tables.get("key_ownership", []):
@@ -509,7 +551,6 @@ def import_full_backup_payload(payload: dict) -> dict[str, int]:
           """
           INSERT INTO key_ownership (key_value, owner_user_id, product_name, created_at)
           VALUES (?, ?, ?, ?)
-          ON CONFLICT(key_value) DO NOTHING
           """,
           (
               kval,
@@ -519,6 +560,19 @@ def import_full_backup_payload(payload: dict) -> dict[str, int]:
           ),
       )
       restored["key_ownership"] += 1
+
+    pay_rows = tables.get("payment_settings", [])
+    if pay_rows:
+      pr = pay_rows[0]
+      bk = (pr.get("bkash") or DEFAULT_BKASH).strip()
+      ng = (pr.get("nagad") or DEFAULT_NAGAD).strip()
+      cur.execute(
+          """
+          INSERT INTO payment_settings (id, bkash, nagad) VALUES (1, ?, ?)
+          ON CONFLICT(id) DO UPDATE SET bkash = excluded.bkash, nagad = excluded.nagad
+          """,
+          (bk, ng),
+      )
 
     conn.commit()
     return restored
@@ -766,6 +820,51 @@ def init_db():
   conn.close()
 
 
+def seed_default_catalog(force: bool = False) -> int:
+  conn = get_conn()
+  cur = conn.cursor()
+  existing = cur.execute("SELECT COUNT(*) FROM products").fetchone()[0]
+  if existing > 0 and not force:
+    conn.close()
+    return 0
+
+  added_products = 0
+  for item in DEFAULT_CATALOG_SEED:
+    pname = item["name"].strip().upper()
+    cat = item["category"].strip().upper()
+    row = cur.execute(
+        "SELECT id FROM products WHERE UPPER(name) = ? AND category = ?",
+        (pname, cat),
+    ).fetchone()
+    if row:
+      pid = row["id"]
+    else:
+      cur.execute(
+          "INSERT INTO products (name, category) VALUES (?, ?)", (pname, cat)
+      )
+      pid = cur.lastrowid
+      added_products += 1
+
+    for dur, price, bonus in item["plans"]:
+      canon_d = canon_duration(dur)
+      exists_plan = cur.execute(
+          "SELECT id FROM plans WHERE product_id = ? AND duration = ?",
+          (pid, canon_d),
+      ).fetchone()
+      if not exists_plan:
+        cur.execute(
+            """
+            INSERT INTO plans (product_id, duration, price, stock, bonus)
+            VALUES (?, ?, ?, 25, ?)
+            """,
+            (pid, canon_d, float(price), bonus),
+        )
+
+  conn.commit()
+  conn.close()
+  return added_products
+
+
 def register_or_update_user(message: Message):
   uid = message.from_user.id
   full_name = message.from_user.full_name or "User"
@@ -857,6 +956,14 @@ def admin_panel_kb() -> InlineKeyboardMarkup:
               InlineKeyboardButton(text="🗑 Del Item", callback_data="adm_delmenu"),
           ],
           [
+              InlineKeyboardButton(text="🧹 Del All Plans", callback_data="adm_delallplans"),
+              InlineKeyboardButton(text="🗑 Del All Prods", callback_data="adm_delallprods"),
+          ],
+          [
+              InlineKeyboardButton(text="💥 Reset All (Backup)", callback_data="adm_resetall"),
+              InlineKeyboardButton(text="♻️ Restore JSON", callback_data="adm_restore"),
+          ],
+          [
               InlineKeyboardButton(text="📋 Pending Orders", callback_data="adm_orders"),
               InlineKeyboardButton(text="🔐 Lock Key", callback_data="adm_lockkey"),
           ],
@@ -870,9 +977,6 @@ def admin_panel_kb() -> InlineKeyboardMarkup:
           ],
           [
               InlineKeyboardButton(text="💾 Backup", callback_data="adm_backup"),
-              InlineKeyboardButton(text="♻️ Restore", callback_data="adm_restore"),
-          ],
-          [
               InlineKeyboardButton(text="🛡 Lock Menu BTN", callback_data="adm_lockmenu"),
           ],
       ]
@@ -953,10 +1057,11 @@ async def cmd_admin(message: Message):
   conn = get_conn()
   u_cnt = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
   p_cnt = conn.execute("SELECT COUNT(*) FROM products").fetchone()[0]
+  pl_cnt = conn.execute("SELECT COUNT(*) FROM plans").fetchone()[0]
   o_cnt = conn.execute("SELECT COUNT(*) FROM orders WHERE status='pending'").fetchone()[0]
   conn.close()
   await message.answer(
-      f"🛠 <b>PRO ADMIN CONTROL</b>\n👥 Users: <b>{u_cnt}</b> | 📦 Products: <b>{p_cnt}</b> | ⏳ Pending: <b>{o_cnt}</b>",
+      f"🛠 <b>PRO ADMIN CONTROL</b>\n👥 Users: <b>{u_cnt}</b> | 📦 Products: <b>{p_cnt}</b> | ⏱ Plans: <b>{pl_cnt}</b> | ⏳ Pending: <b>{o_cnt}</b>",
       parse_mode="HTML",
       reply_markup=admin_panel_kb(),
   )
@@ -993,8 +1098,49 @@ async def cb_adm_backup(callback: CallbackQuery):
 async def cb_adm_restore(callback: CallbackQuery):
   if callback.from_user.id != ADMIN_ID:
     return
-  prompt = await callback.message.answer("♻️ ব্যাকআপ <code>.json</code> ফাইলটি পাঠান:", parse_mode="HTML")
+  prompt = await callback.message.answer(
+      "♻️ ব্যাকআপ <code>.json</code> ফাইলটি পাঠান (ফাইলে যা আছে ঠিক সেটাই রিস্টোর হবে):",
+      parse_mode="HTML",
+  )
   admin_states[ADMIN_ID] = {"step": "wait_restore_file", "prompt_msg_id": prompt.message_id}
+  await callback.answer()
+
+
+@dp.callback_query(F.data == "adm_resetall")
+async def cb_adm_resetall(callback: CallbackQuery):
+  if callback.from_user.id != ADMIN_ID:
+    return
+  kb = InlineKeyboardMarkup(inline_keyboard=[[
+      InlineKeyboardButton(text="✅ ব্যাকআপ নিয়ে সব রিসেট", callback_data="confirm_resetall"),
+      InlineKeyboardButton(text="❌ বাতিল", callback_data="back_adm_panel"),
+  ]])
+  await callback.message.edit_text(
+      "⚠️ <b>RESET ALL</b>: আগে একটি JSON ব্যাকআপ পাঠানো হবে, তারপর প্রোডাক্ট/প্ল্যান/অর্ডার/লক সব রিসেট হবে। নিশ্চিত?",
+      parse_mode="HTML",
+      reply_markup=kb,
+  )
+  await callback.answer()
+
+
+@dp.callback_query(F.data == "confirm_resetall")
+async def cb_confirm_resetall(callback: CallbackQuery):
+  if callback.from_user.id != ADMIN_ID:
+    return
+  await send_backup_file_to_admin(ADMIN_ID, title_prefix="AUTO BACKUP BEFORE RESET ALL")
+  conn = get_conn()
+  cur = conn.cursor()
+  cur.execute("BEGIN IMMEDIATE")
+  cur.execute("DELETE FROM key_ownership")
+  cur.execute("DELETE FROM orders")
+  cur.execute("DELETE FROM plans")
+  cur.execute("DELETE FROM products")
+  conn.commit()
+  conn.close()
+  await callback.message.edit_text(
+      "💥 সব রিসেট সম্পন্ন! ব্যাকআপ JSON ফাইল পাঠানো হয়েছে—<b>♻️ Restore JSON</b> দিয়ে আবার সব ফেরত আনতে পারবেন।",
+      parse_mode="HTML",
+      reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Back", callback_data="back_adm_panel")]]),
+  )
   await callback.answer()
 
 
@@ -1147,6 +1293,78 @@ async def cb_delp(callback: CallbackQuery):
   conn.close()
   await callback.message.edit_text(
       "🗑 প্রোডাক্ট ডিলিট হয়েছে।",
+      reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Back", callback_data="back_adm_panel")]]),
+  )
+  await callback.answer()
+
+
+@dp.callback_query(F.data == "adm_delallplans")
+async def cb_adm_delallplans(callback: CallbackQuery):
+  if callback.from_user.id != ADMIN_ID:
+    return
+  kb = InlineKeyboardMarkup(inline_keyboard=[[
+      InlineKeyboardButton(text="✅ হ্যাঁ, সব প্ল্যান ডিলিট করুন", callback_data="confirm_delallplans"),
+      InlineKeyboardButton(text="❌ বাতিল", callback_data="back_adm_panel"),
+  ]])
+  await callback.message.edit_text(
+      "⚠️ আপনি কি <b>সব প্রোডাক্টের সব প্ল্যান</b> একসাথে ডিলিট করতে চান?",
+      parse_mode="HTML",
+      reply_markup=kb,
+  )
+  await callback.answer()
+
+
+@dp.callback_query(F.data == "confirm_delallplans")
+async def cb_confirm_delallplans(callback: CallbackQuery):
+  if callback.from_user.id != ADMIN_ID:
+    return
+  await send_backup_file_to_admin(ADMIN_ID, title_prefix="AUTO BACKUP BEFORE DEL ALL PLANS")
+  conn = get_conn()
+  cur = conn.cursor()
+  cur.execute("DELETE FROM plans")
+  deleted = cur.rowcount
+  conn.commit()
+  conn.close()
+  await callback.message.edit_text(
+      f"🧹 সব প্ল্যান ডিলিট হয়েছে! (মোট <b>{deleted}</b>টি প্ল্যান মুছেছে)",
+      parse_mode="HTML",
+      reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Back", callback_data="back_adm_panel")]]),
+  )
+  await callback.answer()
+
+
+@dp.callback_query(F.data == "adm_delallprods")
+async def cb_adm_delallprods(callback: CallbackQuery):
+  if callback.from_user.id != ADMIN_ID:
+    return
+  kb = InlineKeyboardMarkup(inline_keyboard=[[
+      InlineKeyboardButton(text="✅ হ্যাঁ, সব প্রোডাক্ট ও প্ল্যান ডিলিট", callback_data="confirm_delallprods"),
+      InlineKeyboardButton(text="❌ বাতিল", callback_data="back_adm_panel"),
+  ]])
+  await callback.message.edit_text(
+      "⚠️ সতর্কতা: এতে <b>সব প্রোডাক্ট এবং তাদের সব প্ল্যান</b> একসাথে ডিলিট হয়ে যাবে। নিশ্চিত?",
+      parse_mode="HTML",
+      reply_markup=kb,
+  )
+  await callback.answer()
+
+
+@dp.callback_query(F.data == "confirm_delallprods")
+async def cb_confirm_delallprods(callback: CallbackQuery):
+  if callback.from_user.id != ADMIN_ID:
+    return
+  await send_backup_file_to_admin(ADMIN_ID, title_prefix="AUTO BACKUP BEFORE DEL ALL PRODS")
+  conn = get_conn()
+  cur = conn.cursor()
+  cur.execute("DELETE FROM plans")
+  deleted_plans = cur.rowcount
+  cur.execute("DELETE FROM products")
+  deleted_prods = cur.rowcount
+  conn.commit()
+  conn.close()
+  await callback.message.edit_text(
+      f"🗑 সব প্রোডাক্ট ডিলিট হয়েছে! (<b>{deleted_prods}</b> প্রোডাক্ট, <b>{deleted_plans}</b> প্ল্যান)",
+      parse_mode="HTML",
       reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Back", callback_data="back_adm_panel")]]),
   )
   await callback.answer()
@@ -1428,7 +1646,7 @@ async def handle_all(message: Message):
         admin_states.pop(uid, None)
         await safe_delete_messages(uid, [message.message_id, pid_msg])
         await message.answer(
-            f"✅ Restore Done! Users: {restored['users']} | Products: {restored['products']} | Plans: {restored['plans']}"
+            f"✅ Exact Restore Done! Users: {restored['users']} | Products: {restored['products']} | Plans: {restored['plans']} | Orders: {restored['orders']}"
         )
       except Exception as exc:
         logger.warning("Restore failed: %s", exc)
@@ -1635,13 +1853,14 @@ async def start_health_server():
 
 async def main():
   init_db()
+  seed_default_catalog(force=False)
   await start_health_server()
   if not bot or not BOT_TOKEN:
     while True:
       await asyncio.sleep(3600)
   await setup_commands()
   await enforce_clean_menu_button()
-  logger.info("Bot running with MenuButtonCommands lock...")
+  logger.info("Bot running with exact backup/restore & bulk controls...")
   await dp.start_polling(bot)
 
 
