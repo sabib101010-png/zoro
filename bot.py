@@ -32,8 +32,8 @@ logging.basicConfig(
 )
 logger = logging.getLogger("zoro404_bot")
 
-DEFAULT_EXAMPLE_TOKEN = "9211572979:AAEH8LPkOQ8c2DPUhW3s3-z422PqgWqbyj8"
-BOT_TOKEN = (os.getenv("BOT_TOKEN") or DEFAULT_EXAMPLE_TOKEN).strip()
+EXAMPLE_BOT_TOKEN = "9211572979:AAEH8LPkOQ8c2DPUhW3s3-z422PqgWqbyj8"
+BOT_TOKEN = (os.getenv("BOT_TOKEN") or EXAMPLE_BOT_TOKEN).strip()
 ADMIN_ID = int(os.getenv("ADMIN_ID", "8524854849"))
 SUPPORT_HANDLE = os.getenv("SUPPORT_HANDLE", "@ZORO_BROTHER").strip()
 WHATSAPP_NUMBER = os.getenv("WHATSAPP_NUMBER", "01778878676").strip()
@@ -44,6 +44,7 @@ PAYMENT_PROOF_CHANNEL_URL = (
 DB_PATH = os.getenv("DB_PATH", "store_v9.db").strip()
 PORT = int(os.getenv("PORT", "8080"))
 
+# Dolphin Reseller API Config
 DOLPHIN_BASE_URL = (
     os.getenv("DOLPHIN_BASE_URL", "https://dolphinbot.catchmeifyoucan.org")
     .strip()
@@ -83,8 +84,17 @@ def get_conn() -> sqlite3.Connection:
   return conn
 
 
-bot = Bot(token=BOT_TOKEN)
+bot = Bot(token=BOT_TOKEN) if BOT_TOKEN else None
 dp = Dispatcher()
+
+
+async def enforce_clean_menu_button():
+  if not bot:
+    return
+  try:
+    await bot.set_chat_menu_button(menu_button=MenuButtonCommands())
+  except Exception as exc:
+    logger.warning("Failed to enforce MenuButtonCommands: %s", exc)
 
 
 def update_channel_kb() -> InlineKeyboardMarkup:
@@ -94,7 +104,7 @@ def update_channel_kb() -> InlineKeyboardMarkup:
 
 
 async def safe_delete_message(chat_id: int, message_id: int | None):
-  if not message_id:
+  if not message_id or not bot:
     return
   try:
     await bot.delete_message(chat_id=chat_id, message_id=message_id)
@@ -105,14 +115,6 @@ async def safe_delete_message(chat_id: int, message_id: int | None):
 async def safe_delete_messages(chat_id: int, message_ids: list[int | None]):
   for mid in message_ids:
     await safe_delete_message(chat_id, mid)
-
-
-async def enforce_clean_menu_button():
-  """Forces Telegram's Menu Button back to standard Commands mode to block external Mini App/Ad links."""
-  try:
-    await bot.set_chat_menu_button(menu_button=MenuButtonCommands())
-  except Exception as exc:
-    logger.warning("Failed to enforce MenuButtonCommands: %s", exc)
 
 
 def canon_duration(dur: str) -> str:
@@ -202,7 +204,7 @@ def calc_brand_price(
   if days == 0:
     cut = 0.0 if sp <= 25 else 10.0
   elif days <= 1:
-    cut = 20.0 if sp >= 100 else 10.0
+    cut = 10.0 if abs(sp - 60.0) < 1e-6 else (20.0 if sp >= 100 else 10.0)
   elif days <= 3:
     cut = 20.0
   elif days <= 10:
@@ -351,10 +353,10 @@ def export_full_backup_payload() -> dict:
       tables[tbl] = rows
       counts[tbl] = len(rows)
     cur.execute("SELECT * FROM payment_settings WHERE id = 1")
-    pay = cur.fetchone()
-    tables["payment_settings"] = [dict(pay)] if pay else []
+    pay_row = cur.fetchone()
+    tables["payment_settings"] = [dict(pay_row)] if pay_row else []
     return {
-        "version": "zoro404_pro_v10",
+        "version": "zoro404_backup_v7_fixed",
         "exported_at": now_str(),
         "counts": counts,
         "tables": tables,
@@ -405,9 +407,7 @@ def import_full_backup_payload(payload: dict) -> dict[str, int]:
       dur = canon_duration(pl.get("duration") or "")
       if not dur:
         continue
-      cur.execute(
-          "SELECT id FROM products WHERE id = ?", (int(pl["product_id"]),)
-      )
+      cur.execute("SELECT id FROM products WHERE id = ?", (int(pl["product_id"]),))
       if not cur.fetchone():
         continue
       if pl.get("id") is not None:
@@ -527,18 +527,20 @@ def import_full_backup_payload(payload: dict) -> dict[str, int]:
     conn.close()
 
 
-async def send_backup_file_to_admin(chat_id: int, title: str = "DB BACKUP"):
+async def send_backup_file_to_admin(
+    chat_id: int, title_prefix: str = "DATABASE BACKUP READY!"
+):
+  if not bot:
+    return
   payload = export_full_backup_payload()
-  raw = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
-  doc = BufferedInputFile(
-      raw, filename=f"zoro404_backup_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
-  )
+  raw_bytes = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+  filename = f"zoro404_backup_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
   c = payload["counts"]
   await bot.send_document(
       chat_id=chat_id,
-      document=doc,
+      document=BufferedInputFile(raw_bytes, filename=filename),
       caption=(
-          f"💾 <b>{html.escape(title)}</b>\n"
+          f"💾 <b>{html.escape(title_prefix)}</b>\n"
           f"👥 Users: <b>{c['users']}</b> | 📦 Products: <b>{c['products']}</b>\n"
           f"⏱ Plans: <b>{c['plans']}</b> | 🧾 Orders: <b>{c['orders']}</b>"
       ),
@@ -548,6 +550,8 @@ async def send_backup_file_to_admin(chat_id: int, title: str = "DB BACKUP"):
 
 def clean_reset_key_value(raw_text: str) -> str:
   cleaned = (raw_text or "").strip()
+  if not cleaned:
+    return ""
   m = re.search(r"(?:PASS|PASSWORD|PW)\s*[:=\-]?\s*(.+)$", cleaned, flags=re.I)
   if m and m.group(1).strip():
     return m.group(1).strip()
@@ -594,7 +598,8 @@ def assign_key_ownership(
         INSERT INTO key_ownership (key_value, owner_user_id, product_name, created_at)
         VALUES (?, ?, ?, ?)
         ON CONFLICT(key_value) DO UPDATE SET
-            owner_user_id = CASE WHEN key_ownership.owner_user_id = 0 THEN excluded.owner_user_id ELSE key_ownership.owner_user_id END
+            owner_user_id = CASE WHEN key_ownership.owner_user_id = 0 THEN excluded.owner_user_id ELSE key_ownership.owner_user_id END,
+            product_name = excluded.product_name
         """,
         (tok, int(owner_user_id), product_name, ts),
     )
@@ -607,10 +612,7 @@ def verify_key_ownership(
 ) -> tuple[bool, str]:
   clean_k = clean_reset_key_value(submitted_key)
   if not clean_k:
-    return (
-        False,
-        "❌ সঠিক পাসওয়ার্ড দিন।" if lang == "bn" else "❌ Enter a valid password.",
-    )
+    return False, "❌ পাসওয়ার্ডটি ভুল।" if lang == "bn" else "❌ Invalid password."
   if int(requester_user_id) == ADMIN_ID:
     return True, "OK"
   conn = get_conn()
@@ -625,26 +627,14 @@ def verify_key_ownership(
     return True, "OK"
   owner_id = int(row["owner_user_id"] or 0)
   if owner_id not in (0, int(requester_user_id)):
-    return (
-        False,
-        "❌ এই পাসওয়ার্ডটি আপনার অ্যাকাউন্টে লক করা নেই।"
-        if lang == "bn"
-        else "❌ Password is not locked to your account.",
-    )
+    return False, "❌ এই পাসওয়ার্ডটি আপনার অ্যাকাউন্টে লক করা নেই।" if lang == "bn" else "❌ Not locked to your account."
   return True, "OK"
 
 
-async def dolphin_reset_hwid_api(
-    key_val: str, lang: str = "bn"
-) -> tuple[bool, str]:
+async def dolphin_reset_hwid_api(key_val: str, lang: str = "bn") -> tuple[bool, str]:
   clean_key = clean_reset_key_value(key_val)
   if not clean_key or not DOLPHIN_RESELLER_KEY:
-    return (
-        False,
-        "❌ রিসেট API সেট করা নেই বা পাসওয়ার্ড ভুল।"
-        if lang == "bn"
-        else "❌ Reset API not configured or invalid.",
-    )
+    return False, "❌ রিসেট API সেট করা নেই।" if lang == "bn" else "❌ Reset API not set."
   headers = {
       "User-Agent": DOLPHIN_USER_AGENT,
       "X-Reseller-Key": DOLPHIN_RESELLER_KEY,
@@ -660,26 +650,14 @@ async def dolphin_reset_hwid_api(
   async with aiohttp.ClientSession(timeout=timeout) as session:
     for url in endpoints:
       try:
-        async with session.post(
-            url, headers=headers, json={"key": clean_key, "password": clean_key}
-        ) as resp:
+        async with session.post(url, headers=headers, json={"key": clean_key, "password": clean_key}) as resp:
           if resp.status == 404:
             continue
           if 200 <= resp.status < 300:
-            return (
-                True,
-                "✅ HWID / পাসওয়ার্ড রিসেট সফল হয়েছে!"
-                if lang == "bn"
-                else "✅ Reset successful!",
-            )
+            return True, "✅ পাসওয়ার্ড রিসেট সফল হয়েছে।" if lang == "bn" else "✅ Reset successful."
       except aiohttp.ClientError:
         continue
-  return (
-      False,
-      "❌ রিসেট করা যায়নি, সঠিক পাসওয়ার্ড দিয়ে আবার চেষ্টা করুন।"
-      if lang == "bn"
-      else "❌ Reset failed. Check your password.",
-  )
+  return False, "❌ পাসওয়ার্ড রিসেট করা যায়নি।" if lang == "bn" else "❌ Reset failed."
 
 
 def is_valid_trx_or_proof_text(text: str) -> tuple[bool, str, bool]:
@@ -723,11 +701,7 @@ def init_db():
       """
   )
   cur.execute(
-      """
-      CREATE TABLE IF NOT EXISTS products (
-          id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, category TEXT DEFAULT 'ALL'
-      )
-      """
+      "CREATE TABLE IF NOT EXISTS products (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, category TEXT DEFAULT 'ALL')"
   )
   cur.execute(
       """
@@ -748,11 +722,7 @@ def init_db():
       """
   )
   cur.execute(
-      """
-      CREATE TABLE IF NOT EXISTS payment_settings (
-          id INTEGER PRIMARY KEY CHECK (id = 1), bkash TEXT DEFAULT '', nagad TEXT DEFAULT ''
-      )
-      """
+      "CREATE TABLE IF NOT EXISTS payment_settings (id INTEGER PRIMARY KEY CHECK (id = 1), bkash TEXT DEFAULT '', nagad TEXT DEFAULT '')"
   )
   cur.execute(
       """
@@ -775,13 +745,11 @@ def init_db():
 def register_or_update_user(message: Message):
   uid = message.from_user.id
   full_name = message.from_user.full_name or "User"
-  username = (
-      f"@{message.from_user.username}" if message.from_user.username else "N/A"
-  )
+  username = f"@{message.from_user.username}" if message.from_user.username else "N/A"
   joined = now_str()
   conn = get_conn()
   cur = conn.cursor()
-  cur.execute("SELECT lang FROM users WHERE user_id = ?", (uid,))
+  cur.execute("SELECT lang, total_spent FROM users WHERE user_id = ?", (uid,))
   row = cur.fetchone()
   is_new = row is None
   if is_new:
@@ -789,41 +757,32 @@ def register_or_update_user(message: Message):
         "INSERT INTO users (user_id, full_name, username, lang, joined_at) VALUES (?, ?, ?, 'bn', ?)",
         (uid, full_name, username, joined),
     )
+    lang, total_spent = "bn", 0.0
   else:
-    cur.execute(
-        "UPDATE users SET full_name = ?, username = ? WHERE user_id = ?",
-        (full_name, username, uid),
-    )
-  cur.execute("SELECT COUNT(*) AS cnt FROM users")
-  total_users = cur.fetchone()["cnt"]
+    lang = row["lang"] or "bn"
+    total_spent = float(row["total_spent"] or 0.0)
+    cur.execute("UPDATE users SET full_name = ?, username = ? WHERE user_id = ?", (full_name, username, uid))
+  total_users = cur.execute("SELECT COUNT(*) FROM users").fetchone()[0]
   conn.commit()
   conn.close()
-  return is_new, total_users, full_name, username, joined
+  return is_new, lang, total_spent, total_users, full_name, username, joined
 
 
 def get_user_info(user_id: int):
   conn = get_conn()
-  cur = conn.cursor()
-  cur.execute(
+  row = conn.execute(
       "SELECT full_name, username, lang, total_spent FROM users WHERE user_id = ?",
       (user_id,),
-  )
-  row = cur.fetchone()
+  ).fetchone()
   conn.close()
   if not row:
     return "User", "N/A", "bn", 0.0
-  return (
-      row["full_name"] or "User",
-      row["username"] or "N/A",
-      row["lang"] or "bn",
-      float(row["total_spent"] or 0.0),
-  )
+  return row["full_name"] or "User", row["username"] or "N/A", row["lang"] or "bn", float(row["total_spent"] or 0.0)
 
 
 def set_lang(user_id: int, lang: str):
   conn = get_conn()
-  cur = conn.cursor()
-  cur.execute(
+  conn.execute(
       """
       INSERT INTO users (user_id, full_name, username, lang, joined_at)
       VALUES (?, 'User', 'N/A', ?, ?)
@@ -882,6 +841,9 @@ def admin_panel_kb() -> InlineKeyboardMarkup:
           ],
           [
               InlineKeyboardButton(text="💾 Backup", callback_data="adm_backup"),
+              InlineKeyboardButton(text="♻️ Restore", callback_data="adm_restore"),
+          ],
+          [
               InlineKeyboardButton(text="🛡 Lock Menu BTN", callback_data="adm_lockmenu"),
           ],
       ]
@@ -905,18 +867,19 @@ def category_kb() -> InlineKeyboardMarkup:
   )
 
 
-def easy_category_pick_kb(prefix: str = "pickprodcat") -> InlineKeyboardMarkup:
+def easy_category_pick_kb() -> InlineKeyboardMarkup:
   return InlineKeyboardMarkup(
       inline_keyboard=[
           [
-              InlineKeyboardButton(text="🛡 ROOT", callback_data=f"{prefix}_ROOT"),
-              InlineKeyboardButton(text="🔓 NON ROOT", callback_data=f"{prefix}_NON_ROOT"),
+              InlineKeyboardButton(text="🛡 ROOT", callback_data="pickprodcat_ROOT"),
+              InlineKeyboardButton(text="🔓 NON ROOT", callback_data="pickprodcat_NON_ROOT"),
           ],
           [
-              InlineKeyboardButton(text="📱 IOS", callback_data=f"{prefix}_IOS"),
-              InlineKeyboardButton(text="💻 PC / LAPTOP", callback_data=f"{prefix}_PC_LAPTOP"),
+              InlineKeyboardButton(text="📱 IOS", callback_data="pickprodcat_IOS"),
+              InlineKeyboardButton(text="💻 PC / LAPTOP", callback_data="pickprodcat_PC_LAPTOP"),
           ],
-          [InlineKeyboardButton(text="🌐 ALL", callback_data=f"{prefix}_ALL")],
+          [InlineKeyboardButton(text="🌐 ALL", callback_data="pickprodcat_ALL")],
+          [InlineKeyboardButton(text="⬅️ Back", callback_data="back_adm_panel")],
       ]
   )
 
@@ -931,9 +894,10 @@ def order_approve_start_kb(oid: int) -> InlineKeyboardMarkup:
 @dp.message(CommandStart())
 async def cmd_start(message: Message):
   uid = message.from_user.id
+  admin_states.pop(uid, None)
   user_states.pop(uid, None)
-  is_new, total_users, full_name, username, joined = register_or_update_user(message)
-  if is_new and uid != ADMIN_ID:
+  is_new, lang, _, total_users, full_name, username, joined = register_or_update_user(message)
+  if is_new and uid != ADMIN_ID and bot:
     try:
       await bot.send_message(
           ADMIN_ID,
@@ -942,12 +906,12 @@ async def cmd_start(message: Message):
       )
     except Exception:
       pass
-  _, _, lang, _ = get_user_info(uid)
   await message.answer(
-      f"👋 <b>স্বাগতম, {html.escape(full_name)}!</b>\n✨ <b>ZORO 404 OFFICIAL</b> বটে আপনাকে স্বাগতম।"
+      f"👋 <b>স্বাগতম, {html.escape(full_name)}!</b>\n📢 চ্যানেল: <a href='{html.escape(CHANNEL_URL)}'>CLICK HERE</a>"
       if lang == "bn"
       else f"👋 <b>Welcome, {html.escape(full_name)}!</b>",
       parse_mode="HTML",
+      link_preview_options=NO_PREVIEW,
       reply_markup=main_menu(uid, lang),
   )
 
@@ -958,16 +922,24 @@ async def cmd_admin(message: Message):
   if message.from_user.id != ADMIN_ID:
     return
   conn = get_conn()
-  cur = conn.cursor()
-  u_cnt = cur.execute("SELECT COUNT(*) FROM users").fetchone()[0]
-  p_cnt = cur.execute("SELECT COUNT(*) FROM products").fetchone()[0]
-  o_cnt = cur.execute("SELECT COUNT(*) FROM orders WHERE status='pending'").fetchone()[0]
+  u_cnt = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+  p_cnt = conn.execute("SELECT COUNT(*) FROM products").fetchone()[0]
+  o_cnt = conn.execute("SELECT COUNT(*) FROM orders WHERE status='pending'").fetchone()[0]
   conn.close()
   await message.answer(
       f"🛠 <b>PRO ADMIN CONTROL</b>\n👥 Users: <b>{u_cnt}</b> | 📦 Products: <b>{p_cnt}</b> | ⏳ Pending: <b>{o_cnt}</b>",
       parse_mode="HTML",
       reply_markup=admin_panel_kb(),
   )
+
+
+@dp.callback_query(F.data == "back_adm_panel")
+async def cb_back_adm_panel(callback: CallbackQuery):
+  if callback.from_user.id != ADMIN_ID:
+    return
+  admin_states.pop(ADMIN_ID, None)
+  await callback.message.edit_text("🛠 <b>PRO ADMIN CONTROL</b>", parse_mode="HTML", reply_markup=admin_panel_kb())
+  await callback.answer()
 
 
 @dp.callback_query(F.data == "adm_lockmenu")
@@ -986,14 +958,21 @@ async def cb_adm_backup(callback: CallbackQuery):
   await send_backup_file_to_admin(ADMIN_ID)
 
 
+@dp.callback_query(F.data == "adm_restore")
+async def cb_adm_restore(callback: CallbackQuery):
+  if callback.from_user.id != ADMIN_ID:
+    return
+  prompt = await callback.message.answer("♻️ ব্যাকআপ <code>.json</code> ফাইলটি পাঠান:", parse_mode="HTML")
+  admin_states[ADMIN_ID] = {"step": "wait_restore_file", "prompt_msg_id": prompt.message_id}
+  await callback.answer()
+
+
 @dp.callback_query(F.data == "adm_quickadd")
 async def cb_adm_quickadd(callback: CallbackQuery):
   if callback.from_user.id != ADMIN_ID:
     return
   prompt = await callback.message.answer(
-      "⚡ <b>QUICK ADD (Product + Plan)</b>\n"
-      "লিখুন: <code>নাম | 1 DAY:100, 7 DAYS:450</code>\n"
-      "উদাহরণ: <code>DOLPHIN | 1 DAY:100, 3 DAYS:220</code>",
+      "⚡ <b>QUICK ADD</b>\nলিখুন: <code>নাম | 1 DAY:100, 7 DAYS:450</code>",
       parse_mode="HTML",
   )
   admin_states[ADMIN_ID] = {"step": "quick_add_raw", "prompt_msg_id": prompt.message_id}
@@ -1004,9 +983,7 @@ async def cb_adm_quickadd(callback: CallbackQuery):
 async def cb_adm_lockkey(callback: CallbackQuery):
   if callback.from_user.id != ADMIN_ID:
     return
-  prompt = await callback.message.answer(
-      "🔐 লিখুন: <code>user_id key_value</code>", parse_mode="HTML"
-  )
+  prompt = await callback.message.answer("🔐 লিখুন: <code>user_id key_value</code>", parse_mode="HTML")
   admin_states[ADMIN_ID] = {"step": "lock_key", "prompt_msg_id": prompt.message_id}
   await callback.answer()
 
@@ -1031,14 +1008,11 @@ async def cb_pick_prod_cat(callback: CallbackQuery):
     await callback.answer("নাম পাওয়া যায়নি", show_alert=True)
     return
   conn = get_conn()
-  cur = conn.cursor()
-  cur.execute("INSERT INTO products (name, category) VALUES (?, ?)", (pname, cat))
+  conn.execute("INSERT INTO products (name, category) VALUES (?, ?)", (pname, cat))
   conn.commit()
   conn.close()
   await safe_delete_message(ADMIN_ID, callback.message.message_id)
-  await callback.message.answer(
-      f"✅ <b>{html.escape(pname)}</b> [{cat}] যুক্ত হয়েছে!", parse_mode="HTML"
-  )
+  await callback.message.answer(f"✅ <b>{html.escape(pname)}</b> [{cat}] যুক্ত হয়েছে!", parse_mode="HTML")
   await callback.answer()
 
 
@@ -1052,11 +1026,9 @@ async def cb_adm_addplan(callback: CallbackQuery):
   if not prods:
     await callback.answer("আগে প্রোডাক্ট যোগ করুন", show_alert=True)
     return
-  rows = [
-      [InlineKeyboardButton(text=f"📦 {r['name']} [{r['category']}]", callback_data=f"planprod_{r['id']}")]
-      for r in prods
-  ]
-  await callback.message.answer("⏱ কোন প্রোডাক্টে প্ল্যান দেবেন?", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+  rows = [[InlineKeyboardButton(text=f"📦 {r['name']} [{r['category']}]", callback_data=f"planprod_{r['id']}")] for r in prods]
+  rows.append([InlineKeyboardButton(text="⬅️ Back", callback_data="back_adm_panel")])
+  await callback.message.edit_text("⏱ কোন প্রোডাক্টে প্ল্যান দেবেন?", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
   await callback.answer()
 
 
@@ -1065,7 +1037,7 @@ async def cb_plan_prod(callback: CallbackQuery):
   if callback.from_user.id != ADMIN_ID:
     return
   pid = int(callback.data.split("_", 1)[1])
-  prompt = await callback.message.answer("লিখুন: <code>1 DAY 150</code> (বা <code>1 7 30</code> ও পরের মেসেজে দাম)", parse_mode="HTML")
+  prompt = await callback.message.answer("লিখুন: <code>1 DAY 150</code>", parse_mode="HTML")
   admin_states[ADMIN_ID] = {"step": "addplan_raw", "pid": pid, "prompt_msg_id": prompt.message_id}
   await callback.answer()
 
@@ -1075,15 +1047,14 @@ async def cb_adm_editplan(callback: CallbackQuery):
   if callback.from_user.id != ADMIN_ID:
     return
   conn = get_conn()
-  rows = conn.execute(
-      "SELECT pl.id, p.name, pl.duration, pl.price FROM plans pl JOIN products p ON pl.product_id=p.id ORDER BY pl.id"
-  ).fetchall()
+  rows = conn.execute("SELECT pl.id, p.name, pl.duration, pl.price FROM plans pl JOIN products p ON pl.product_id=p.id ORDER BY pl.id").fetchall()
   conn.close()
   if not rows:
     await callback.answer("প্ল্যান নেই", show_alert=True)
     return
   kb = [[InlineKeyboardButton(text=f"✏️ {r['name']} {r['duration']} (৳{r['price']:.0f})", callback_data=f"edp_{r['id']}")] for r in rows]
-  await callback.message.answer("দাম বদলাতে চাপুন:", reply_markup=InlineKeyboardMarkup(inline_keyboard=kb))
+  kb.append([InlineKeyboardButton(text="⬅️ Back", callback_data="back_adm_panel")])
+  await callback.message.edit_text("দাম বদলাতে চাপুন:", reply_markup=InlineKeyboardMarkup(inline_keyboard=kb))
   await callback.answer()
 
 
@@ -1102,12 +1073,11 @@ async def cb_adm_setoffer(callback: CallbackQuery):
   if callback.from_user.id != ADMIN_ID:
     return
   conn = get_conn()
-  rows = conn.execute(
-      "SELECT pl.id, p.name, pl.duration, pl.bonus FROM plans pl JOIN products p ON pl.product_id=p.id ORDER BY pl.id"
-  ).fetchall()
+  rows = conn.execute("SELECT pl.id, p.name, pl.duration FROM plans pl JOIN products p ON pl.product_id=p.id ORDER BY pl.id").fetchall()
   conn.close()
   kb = [[InlineKeyboardButton(text=f"🎁 {r['name']} {r['duration']}", callback_data=f"ofp_{r['id']}")] for r in rows]
-  await callback.message.answer("অফার সেট করুন:", reply_markup=InlineKeyboardMarkup(inline_keyboard=kb))
+  kb.append([InlineKeyboardButton(text="⬅️ Back", callback_data="back_adm_panel")])
+  await callback.message.edit_text("অফার সেট করুন:", reply_markup=InlineKeyboardMarkup(inline_keyboard=kb))
   await callback.answer()
 
 
@@ -1129,7 +1099,8 @@ async def cb_adm_delmenu(callback: CallbackQuery):
   prods = conn.execute("SELECT id, name FROM products ORDER BY id").fetchall()
   conn.close()
   kb = [[InlineKeyboardButton(text=f"🗑 {r['name']}", callback_data=f"delp_{r['id']}")] for r in prods]
-  await callback.message.answer("ডিলিট করতে প্রোডাক্ট বাছুন:", reply_markup=InlineKeyboardMarkup(inline_keyboard=kb))
+  kb.append([InlineKeyboardButton(text="⬅️ Back", callback_data="back_adm_panel")])
+  await callback.message.edit_text("ডিলিট করতে প্রোডাক্ট বাছুন:", reply_markup=InlineKeyboardMarkup(inline_keyboard=kb))
   await callback.answer()
 
 
@@ -1143,7 +1114,7 @@ async def cb_delp(callback: CallbackQuery):
   conn.execute("DELETE FROM products WHERE id=?", (pid,))
   conn.commit()
   conn.close()
-  await callback.message.edit_text("🗑 প্রোডাক্ট ডিলিট হয়েছে।")
+  await callback.message.edit_text("🗑 প্রোডাক্ট ডিলিট হয়েছে।", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Back", callback_data="back_adm_panel")]]))
   await callback.answer()
 
 
@@ -1152,11 +1123,14 @@ async def cb_adm_paynums(callback: CallbackQuery):
   if callback.from_user.id != ADMIN_ID:
     return
   bk, ng = get_payment_numbers()
-  kb = InlineKeyboardMarkup(inline_keyboard=[[
-      InlineKeyboardButton(text="📱 Set bKash", callback_data="sp_bkash"),
-      InlineKeyboardButton(text="📱 Set Nagad", callback_data="sp_nagad"),
-  ]])
-  await callback.message.answer(f"bKash: <code>{bk}</code>\nNagad: <code>{ng}</code>", parse_mode="HTML", reply_markup=kb)
+  kb = InlineKeyboardMarkup(inline_keyboard=[
+      [
+          InlineKeyboardButton(text="📱 Set bKash", callback_data="sp_bkash"),
+          InlineKeyboardButton(text="📱 Set Nagad", callback_data="sp_nagad"),
+      ],
+      [InlineKeyboardButton(text="⬅️ Back", callback_data="back_adm_panel")],
+  ])
+  await callback.message.edit_text(f"bKash: <code>{bk}</code>\nNagad: <code>{ng}</code>", parse_mode="HTML", reply_markup=kb)
   await callback.answer()
 
 
@@ -1248,7 +1222,7 @@ async def cb_rej(callback: CallbackQuery):
   conn.execute("UPDATE orders SET status='rejected' WHERE id=?", (oid,))
   conn.commit()
   conn.close()
-  if row:
+  if row and bot:
     try:
       await bot.send_message(row["user_id"], f"❌ অর্ডার #{oid} রিজেক্ট করা হয়েছে।")
     except Exception:
@@ -1272,7 +1246,8 @@ async def cb_lang(callback: CallbackQuery):
   uid = callback.from_user.id
   set_lang(uid, lang)
   await callback.message.edit_text("✅ ভাষা আপডেট হয়েছে!" if lang == "bn" else "✅ Language updated!")
-  await bot.send_message(uid, "মেনু রেডি:", reply_markup=main_menu(uid, lang))
+  if bot:
+    await bot.send_message(uid, "মেনু রেডি:", reply_markup=main_menu(uid, lang))
   await callback.answer()
 
 
@@ -1317,6 +1292,12 @@ async def btn_buy(message: Message):
   await message.answer("🛒 ক্যাটাগরি সিলেক্ট করুন:", reply_markup=category_kb())
 
 
+@dp.callback_query(F.data == "back_cats")
+async def cb_back_cats(callback: CallbackQuery):
+  await callback.message.edit_text("🛒 ক্যাটাগরি সিলেক্ট করুন:", reply_markup=category_kb())
+  await callback.answer()
+
+
 @dp.callback_query(F.data.startswith("cat_"))
 async def cb_cat(callback: CallbackQuery):
   cat = callback.data.split("_", 1)[1]
@@ -1330,6 +1311,7 @@ async def cb_cat(callback: CallbackQuery):
     await callback.answer("এই ক্যাটাগরিতে প্রোডাক্ট নেই", show_alert=True)
     return
   kb = [[InlineKeyboardButton(text=f"🔹 {r['name'].upper()}", callback_data=f"prod_{r['id']}")] for r in prods]
+  kb.append([InlineKeyboardButton(text="⬅️ Back", callback_data="back_cats")])
   await callback.message.edit_text("📦 প্রোডাক্ট সিলেক্ট করুন:", reply_markup=InlineKeyboardMarkup(inline_keyboard=kb))
   await callback.answer()
 
@@ -1340,7 +1322,7 @@ async def cb_prod(callback: CallbackQuery):
   uid = callback.from_user.id
   _, _, _, spent = get_user_info(uid)
   conn = get_conn()
-  p = conn.execute("SELECT name FROM products WHERE id=?", (pid,)).fetchone()
+  p = conn.execute("SELECT name, category FROM products WHERE id=?", (pid,)).fetchone()
   plans = conn.execute("SELECT id, duration, price, bonus FROM plans WHERE product_id=? ORDER BY id", (pid,)).fetchall()
   conn.close()
   if not p or not plans:
@@ -1351,6 +1333,7 @@ async def cb_prod(callback: CallbackQuery):
     _, _, fp = calc_discount_details(p["name"], pl["duration"], float(pl["price"]), 0.0, spent)
     b = f" ({pl['bonus']})" if pl["bonus"] else ""
     kb.append([InlineKeyboardButton(text=f"⏱ {pl['duration']} | ৳{fp:.0f}{b}", callback_data=f"plan_{pl['id']}")])
+  kb.append([InlineKeyboardButton(text="⬅️ Back", callback_data=f"cat_{p['category'] or 'ALL'}")])
   await callback.message.edit_text(f"📦 <b>{html.escape(p['name'].upper())}</b>", parse_mode="HTML", reply_markup=InlineKeyboardMarkup(inline_keyboard=kb))
   await callback.answer()
 
@@ -1393,6 +1376,23 @@ async def handle_all(message: Message):
     st = admin_states[uid]
     step = st.get("step")
     pid_msg = st.get("prompt_msg_id")
+
+    if step == "wait_restore_file" and message.document and bot:
+      buf = io.BytesIO()
+      try:
+        await send_backup_file_to_admin(uid, title_prefix="PRE-RESTORE SAFETY BACKUP")
+        await bot.download(message.document, destination=buf)
+        data = json.loads(buf.getvalue().decode("utf-8"))
+        restored = import_full_backup_payload(data)
+        admin_states.pop(uid, None)
+        await safe_delete_messages(uid, [message.message_id, pid_msg])
+        await message.answer(
+            f"✅ Restore Done! Users: {restored['users']} | Products: {restored['products']} | Plans: {restored['plans']}"
+        )
+      except Exception as exc:
+        logger.warning("Restore failed: %s", exc)
+        await message.answer("❌ রিস্টোর ব্যর্থ হয়েছে। ফাইলটি চেক করুন।")
+      return
 
     if step == "quick_add_raw" and "|" in txt:
       pname, rest = [x.strip() for x in txt.split("|", 1)]
@@ -1456,9 +1456,13 @@ async def handle_all(message: Message):
 
     if step == "lock_key" and " " in txt:
       u_s, k_s = txt.split(" ", 1)
-      assign_key_ownership(k_s, int(u_s))
+      try:
+        assign_key_ownership(k_s, int(u_s.strip()))
+      except ValueError:
+        await message.answer("❌ সঠিক User ID দিন।")
+        return
       admin_states.pop(uid, None)
-      await message.answer(f"🔐 Key locked to <code>{u_s}</code>", parse_mode="HTML")
+      await message.answer(f"🔐 Key locked to <code>{u_s.strip()}</code>", parse_mode="HTML")
       return
 
     if step == "set_pay" and len(txt) >= 4:
@@ -1481,15 +1485,18 @@ async def handle_all(message: Message):
       await message.answer(f"👤 {u['full_name']} ({u['username']})\n💰 Spent: ৳{u['total_spent']:.0f}\n{o_txt}")
       return
 
-    if step == "approve_key" and txt:
+    if step == "approve_key" and txt and bot:
       oid = st["oid"]
       conn = get_conn()
-      row = conn.execute("SELECT user_id, plan_id, final_amount FROM orders WHERE id=?", (oid,)).fetchone()
+      row = conn.execute(
+          "SELECT o.user_id, o.final_amount, p.name FROM orders o JOIN plans pl ON o.plan_id=pl.id JOIN products p ON pl.product_id=p.id WHERE o.id=?",
+          (oid,),
+      ).fetchone()
       if row:
         conn.execute("UPDATE orders SET status='approved', delivered_key=? WHERE id=?", (txt, oid))
         conn.execute("UPDATE users SET total_spent = total_spent + ? WHERE user_id=?", (float(row["final_amount"] or 0.0), row["user_id"]))
         conn.commit()
-        assign_key_ownership(txt, row["user_id"])
+        assign_key_ownership(txt, row["user_id"], product_name=row["name"] or "DOLPHIN")
         try:
           await bot.send_message(row["user_id"], f"✅ অর্ডার #{oid} এপ্রুভ!\n🔑 <code>{html.escape(txt)}</code>", parse_mode="HTML")
         except Exception:
@@ -1499,7 +1506,7 @@ async def handle_all(message: Message):
       await safe_delete_messages(uid, [message.message_id, pid_msg, st.get("alert_msg_id")])
       return
 
-    if step == "broadcast" and txt:
+    if step == "broadcast" and txt and bot:
       conn = get_conn()
       users = [r[0] for r in conn.execute("SELECT user_id FROM users").fetchall()]
       conn.close()
@@ -1509,6 +1516,7 @@ async def handle_all(message: Message):
         try:
           await bot.send_message(u_id, f"📢 <b>{html.escape(txt)}</b>", parse_mode="HTML")
           ok += 1
+          await asyncio.sleep(0.05)
         except Exception:
           pass
       await message.answer(f"✅ Sent to {ok}/{len(users)}")
@@ -1529,13 +1537,13 @@ async def handle_all(message: Message):
       await message.answer(amsg)
       return
 
-    if step == "wait_proof":
+    if step == "wait_proof" and bot:
       has_photo = bool(message.photo)
       valid, cleaned, is_mob = is_valid_trx_or_proof_text(txt)
       if not has_photo and not valid:
         await message.answer("❌ সঠিক TrxID, নম্বর বা স্ক্রিনশট দিন।")
         return
-      if valid and is_duplicate_proof(cleaned, is_mob):
+      if valid and is_duplicate_proof(cleaned, is_mobile=is_mob):
         await message.answer("❌ ডুপ্লিকেট TrxID!")
         return
       oid = ust["oid"]
@@ -1561,6 +1569,8 @@ async def handle_all(message: Message):
 
 
 async def setup_commands():
+  if not bot:
+    return
   cmds = [
       BotCommand(command="start", description="মেনু খুলুন"),
       BotCommand(command="admin", description="অ্যাডমিন প্যানেল"),
@@ -1585,9 +1595,12 @@ async def start_health_server():
 async def main():
   init_db()
   await start_health_server()
+  if not bot or not BOT_TOKEN:
+    while True:
+      await asyncio.sleep(3600)
   await setup_commands()
   await enforce_clean_menu_button()
-  logger.info("Bot running with clean MenuButtonCommands lock...")
+  logger.info("Bot running with MenuButtonCommands lock...")
   await dp.start_polling(bot)
 
 
