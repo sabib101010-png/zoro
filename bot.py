@@ -49,7 +49,7 @@ DEFAULT_NAGAD = "01778879676"
 
 CATEGORY_LABELS = {
     "ROOT": "📱 ROOT PANELS",
-    "NON_ROOT": "🛡 NON-ROOT / EXTERNAL",
+    "NON_ROOT": "🛡 NON ROOT",
     "IOS": "🍏 IOS PANELS",
     "PC": "💻 PC PANELS",
     "ALL": "📦 OTHER / ALL",
@@ -175,6 +175,64 @@ DEFAULT_CATALOG_SEED = [
             ("7 DAYS", 190, 50, ""),
             ("15 DAYS", 330, 50, ""),
             ("30 DAYS", 460, 50, "Best Value"),
+        ],
+    ),
+    (
+        "PRIME MOD-NON ROOT",
+        "NON_ROOT",
+        [
+            ("1 DAY", 40, 0, ""),
+            ("3 DAYS", 125, 50, ""),
+            ("7 DAYS", 255, 50, ""),
+            ("10 DAYS", 255, 50, "Best Value"),
+        ],
+    ),
+    (
+        "BR MOD APK MOD",
+        "NON_ROOT",
+        [
+            ("1 DAY", 25, 50, ""),
+            ("10 DAYS", 240, 50, ""),
+            ("30 DAYS", 400, 50, "Best Value"),
+        ],
+    ),
+    (
+        "PHANTOM ANDROID-IOS",
+        "NON_ROOT",
+        [
+            ("1 HOUR", 20, 0, ""),
+            ("3 HOURS", 40, 0, ""),
+            ("6 HOURS", 70, 0, ""),
+            ("1 DAY", 80, 50, ""),
+            ("12 HOURS", 155, 50, ""),
+            ("3 DAYS", 290, 50, ""),
+            ("7 DAYS", 440, 0, ""),
+            ("30 DAYS", 995, 50, "Best Value"),
+        ],
+    ),
+    (
+        "MYTH PANEL ANDROID & IOS",
+        "NON_ROOT",
+        [
+            ("1 HOUR", 15, 0, ""),
+            ("3 HOURS", 25, 0, ""),
+            ("6 HOURS", 35, 0, ""),
+            ("12 HOURS", 90, 50, ""),
+            ("24 HOURS", 115, 50, ""),
+            ("3 DAYS", 165, 50, ""),
+            ("7 DAYS", 290, 50, ""),
+            ("15 DAYS", 405, 50, ""),
+            ("30 DAYS", 405, 50, "Best Value"),
+        ],
+    ),
+    (
+        "HG CHEATS APK",
+        "NON_ROOT",
+        [
+            ("1 DAY", 55, 0, ""),
+            ("7 DAYS", 140, 0, ""),
+            ("10 DAYS", 200, 0, ""),
+            ("30 DAYS", 280, 0, "Best Value"),
         ],
     ),
 ]
@@ -368,6 +426,22 @@ def build_catalog_seed_text() -> tuple[str, int, int]:
   return "\n".join(lines), len(prods), total_plans
 
 
+def get_all_categories_for_shop() -> list[str]:
+  conn = get_conn()
+  db_cats = [
+      (r["category"] or "ALL").strip().upper()
+      for r in conn.execute(
+          "SELECT DISTINCT category FROM products ORDER BY id"
+      ).fetchall()
+  ]
+  conn.close()
+  merged = ["ROOT", "NON_ROOT", "IOS", "PC"]
+  for c in db_cats:
+    if c and c not in merged:
+      merged.append(c)
+  return merged
+
+
 def seed_default_catalog(force: bool = False):
   conn = get_conn()
   cur = conn.cursor()
@@ -476,7 +550,7 @@ def export_full_backup_payload() -> dict:
     ).fetchone()
     tables["payment_settings"] = [dict(pay_row)] if pay_row else []
     return {
-        "version": "zoro404_backup_v16",
+        "version": "zoro404_backup_v17",
         "exported_at": now_str(),
         "counts": counts,
         "tables": tables,
@@ -825,7 +899,7 @@ async def cb_reseed(callback: CallbackQuery):
   if callback.from_user.id != ADMIN_ID:
     return
   seed_default_catalog(force=True)
-  await callback.answer("সব ১৩টা প্রোডাক্ট ও দাম সেট হয়েছে!", show_alert=True)
+  await callback.answer("সব ১৮টা প্রোডাক্ট ও দাম সেট হয়েছে!", show_alert=True)
 
 
 @dp.callback_query(F.data == "adm_addplan")
@@ -1191,18 +1265,7 @@ async def btn_orders(message: Message):
 
 @dp.message(F.text.in_(["🛒 পাসওয়ার্ড কিনুন", "🛒 Buy Keys"]))
 async def btn_buy(message: Message):
-  conn = get_conn()
-  cats = [
-      (r["category"] or "ALL").strip().upper()
-      for r in conn.execute(
-          "SELECT DISTINCT category FROM products ORDER BY id"
-      ).fetchall()
-  ]
-  total_prods = conn.execute("SELECT COUNT(*) FROM products").fetchone()[0]
-  conn.close()
-  if total_prods == 0:
-    await message.answer("এখন কোনো প্রোডাক্ট নেই।")
-    return
+  cats = get_all_categories_for_shop()
   await message.answer(
       "🗂 <b>ক্যাটাগরি সিলেক্ট করুন:</b>",
       parse_mode="HTML",
@@ -1213,14 +1276,7 @@ async def btn_buy(message: Message):
 @dp.callback_query(F.data == "back_cats")
 async def cb_back_cats(callback: CallbackQuery):
   user_states.pop(callback.from_user.id, None)
-  conn = get_conn()
-  cats = [
-      (r["category"] or "ALL").strip().upper()
-      for r in conn.execute(
-          "SELECT DISTINCT category FROM products ORDER BY id"
-      ).fetchall()
-  ]
-  conn.close()
+  cats = get_all_categories_for_shop()
   await callback.message.edit_text(
       "🗂 <b>ক্যাটাগরি সিলেক্ট করুন:</b>",
       parse_mode="HTML",
@@ -1284,10 +1340,11 @@ async def cb_prod(callback: CallbackQuery):
   cat_key = (p["category"] or "ALL").strip().upper()
   kb = []
   for pl in plans:
+    stock_tag = " • STOCK OUT" if int(pl["stock"] or 0) <= 0 else ""
     bonus_txt = f" • {pl['bonus']}" if pl["bonus"] else ""
     kb.append([
         InlineKeyboardButton(
-            text=f"⏱ {pl['duration']} | ৳{pl['price']:.0f}{bonus_txt}",
+            text=f"⏱ {pl['duration']} | ৳{pl['price']:.0f}{bonus_txt}{stock_tag}",
             callback_data=f"plan_{pl['id']}",
         )
     ])
@@ -1311,11 +1368,15 @@ async def cb_plan(callback: CallbackQuery):
   uid = callback.from_user.id
   conn = get_conn()
   row = conn.execute(
-      "SELECT p.id AS pid, p.name, pl.duration, pl.price FROM plans pl JOIN products p ON pl.product_id=p.id WHERE pl.id=?",
+      "SELECT p.id AS pid, p.name, pl.duration, pl.price, pl.stock FROM plans pl JOIN products p ON pl.product_id=p.id WHERE pl.id=?",
       (plid,),
   ).fetchone()
   if not row:
     conn.close()
+    return
+  if int(row["stock"] or 0) <= 0:
+    conn.close()
+    await callback.answer("এই প্ল্যানটি এখন Stock Out", show_alert=True)
     return
   fp = float(row["price"])
   cur = conn.cursor()
