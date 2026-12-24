@@ -47,6 +47,14 @@ NO_PREVIEW = LinkPreviewOptions(is_disabled=True)
 DEFAULT_BKASH = "01862849299"
 DEFAULT_NAGAD = "01778879676"
 
+CATEGORY_LABELS = {
+    "ROOT": "📱 ROOT PANELS",
+    "NON_ROOT": "🛡 NON-ROOT / EXTERNAL",
+    "IOS": "🍏 IOS PANELS",
+    "PC": "💻 PC PANELS",
+    "ALL": "📦 OTHER / ALL",
+}
+
 DEFAULT_CATALOG_SEED = [
     (
         "LUNOX AIMKILL - PC",
@@ -227,6 +235,16 @@ def support_kb() -> InlineKeyboardMarkup:
   )
 
 
+def back_to_admin_kb() -> InlineKeyboardMarkup:
+  return InlineKeyboardMarkup(
+      inline_keyboard=[[
+          InlineKeyboardButton(
+              text="⬅️ Back to Admin", callback_data="back_adm_panel"
+          )
+      ]]
+  )
+
+
 def canon_duration(dur: str) -> str:
   s = re.sub(r"\s+", " ", (dur or "").strip())
   m = re.fullmatch(r"(\d+)\s*(hours?|hrs?|ঘণ্টা|ঘন্টা|h)", s, flags=re.I)
@@ -292,6 +310,62 @@ def build_bd_payment_block(amount: float) -> str:
       f"Send money allow⚠️\n"
       f"Send Screenshot After Payment ⚠️"
   )
+
+
+def split_text_chunks(text: str, limit: int = 3500) -> list[str]:
+  lines = (text or "").splitlines()
+  chunks: list[str] = []
+  buf: list[str] = []
+  cur_len = 0
+
+  for line in lines:
+    add_len = len(line) + (1 if buf else 0)
+    if buf and cur_len + add_len > limit:
+      chunks.append("\n".join(buf))
+      buf = [line]
+      cur_len = len(line)
+    else:
+      buf.append(line)
+      cur_len += add_len
+
+  if buf:
+    chunks.append("\n".join(buf))
+  return chunks or [""]
+
+
+def build_catalog_seed_text() -> tuple[str, int, int]:
+  conn = get_conn()
+  prods = conn.execute(
+      "SELECT id, name, category FROM products ORDER BY id"
+  ).fetchall()
+  lines = ["DEFAULT_CATALOG_SEED = ["]
+  total_plans = 0
+
+  for p in prods:
+    cat = (p["category"] or "ALL").strip().upper()
+    pname = (p["name"] or "").strip()
+    plans = conn.execute(
+        "SELECT duration, price, stock, bonus FROM plans WHERE product_id=? ORDER BY id",
+        (p["id"],),
+    ).fetchall()
+    total_plans += len(plans)
+
+    lines.append("    (")
+    lines.append(f"        {pname!r},")
+    lines.append(f"        {cat!r},")
+    lines.append("        [")
+    for pl in plans:
+      dur = (pl["duration"] or "").strip()
+      price = int(round(float(pl["price"] or 0)))
+      stock = int(pl["stock"] or 0)
+      bonus = (pl["bonus"] or "").strip()
+      lines.append(f"            ({dur!r}, {price}, {stock}, {bonus!r}),")
+    lines.append("        ],")
+    lines.append("    ),")
+
+  lines.append("]")
+  conn.close()
+  return "\n".join(lines), len(prods), total_plans
 
 
 def seed_default_catalog(force: bool = False):
@@ -402,7 +476,7 @@ def export_full_backup_payload() -> dict:
     ).fetchone()
     tables["payment_settings"] = [dict(pay_row)] if pay_row else []
     return {
-        "version": "zoro404_backup_v14",
+        "version": "zoro404_backup_v16",
         "exported_at": now_str(),
         "counts": counts,
         "tables": tables,
@@ -501,6 +575,7 @@ async def send_backup_file_to_admin(chat_id: int, title_prefix: str = "BACKUP"):
       document=BufferedInputFile(raw_bytes, filename=filename),
       caption=f"💾 <b>{html.escape(title_prefix)}</b>",
       parse_mode="HTML",
+      reply_markup=back_to_admin_kb(),
   )
 
 
@@ -605,10 +680,39 @@ def admin_panel_kb() -> InlineKeyboardMarkup:
           [
               InlineKeyboardButton(
                   text="💥 Reset All", callback_data="adm_resetall"
-              )
+              ),
+              InlineKeyboardButton(
+                  text="📋 Export Seed", callback_data="adm_export_seed"
+              ),
           ],
       ]
   )
+
+
+def build_category_kb(categories: list[str]) -> InlineKeyboardMarkup:
+  rows: list[list[InlineKeyboardButton]] = []
+  ordered = ["ROOT", "NON_ROOT", "IOS", "PC", "ALL"]
+  seen = set()
+
+  def _add_cat(cat_key: str):
+    key = (cat_key or "ALL").strip().upper()
+    if key in seen:
+      return
+    seen.add(key)
+    label = CATEGORY_LABELS.get(key, f"📂 {key.replace('_', ' ')}")
+    rows.append([InlineKeyboardButton(text=label, callback_data=f"cat_{key}")])
+
+  for c in ordered:
+    if c in categories:
+      _add_cat(c)
+  for c in categories:
+    _add_cat(c)
+
+  if not rows:
+    rows.append(
+        [InlineKeyboardButton(text="📦 ALL PRODUCTS", callback_data="cat_ALL")]
+    )
+  return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def order_approve_kb(oid: int) -> InlineKeyboardMarkup:
@@ -679,6 +783,43 @@ async def cb_back_adm(callback: CallbackQuery):
   await callback.answer()
 
 
+@dp.callback_query(F.data == "adm_export_seed")
+async def cb_export_seed(callback: CallbackQuery):
+  if callback.from_user.id != ADMIN_ID:
+    return
+  await callback.answer("সব প্রোডাক্ট এক্সপোর্ট হচ্ছে...")
+
+  seed_text, prod_count, plan_count = build_catalog_seed_text()
+  chunks = split_text_chunks(seed_text, limit=3500)
+  total_parts = len(chunks)
+
+  for idx, part in enumerate(chunks, start=1):
+    header = (
+        f"📋 <b>Catalog Seed ({idx}/{total_parts})</b> — "
+        f"📦 {prod_count} প্রোডাক্ট | ⏱ {plan_count} প্ল্যান\n"
+    )
+    is_last = idx == total_parts
+    await callback.message.answer(
+        f"{header}<pre>{html.escape(part)}</pre>",
+        parse_mode="HTML",
+        reply_markup=back_to_admin_kb() if is_last else None,
+    )
+    if total_parts > 1:
+      await asyncio.sleep(0.15)
+
+  raw = seed_text.encode("utf-8")
+  fname = f"catalog_seed_{datetime.now().strftime('%Y%m%d_%H%M%S')}.py"
+  await callback.message.answer_document(
+      document=BufferedInputFile(raw, filename=fname),
+      caption=(
+          f"📄 <b>Full Seed File</b> — মোট <b>{prod_count}</b> প্রোডাক্ট, "
+          f"<b>{plan_count}</b> প্ল্যান, <b>{len(seed_text.splitlines())}</b> লাইন।"
+      ),
+      parse_mode="HTML",
+      reply_markup=back_to_admin_kb(),
+  )
+
+
 @dp.callback_query(F.data == "adm_reseed")
 async def cb_reseed(callback: CallbackQuery):
   if callback.from_user.id != ADMIN_ID:
@@ -703,7 +844,7 @@ async def cb_addplan(callback: CallbackQuery):
       for r in prods
   ]
   kb.append(
-      [InlineKeyboardButton(text="⬅️ Back", callback_data="back_adm_panel")]
+      [InlineKeyboardButton(text="⬅️ Back to Admin", callback_data="back_adm_panel")]
   )
   await callback.message.edit_text(
       "প্ল্যান যোগ করতে প্রোডাক্ট বাছুন:",
@@ -719,7 +860,9 @@ async def cb_planprod(callback: CallbackQuery):
   pid = int(callback.data.split("_", 1)[1])
   admin_states[ADMIN_ID] = {"step": "addplan_raw", "pid": pid}
   await callback.message.answer(
-      "লিখুন: <code>7 DAYS 300</code>", parse_mode="HTML"
+      "লিখুন: <code>7 DAYS 300</code>",
+      parse_mode="HTML",
+      reply_markup=back_to_admin_kb(),
   )
   await callback.answer()
 
@@ -740,10 +883,10 @@ async def cb_editplan(callback: CallbackQuery):
               callback_data=f"edp_{r['id']}",
           )
       ]
-      for r in rows[:45]
+      for r in rows
   ]
   kb.append(
-      [InlineKeyboardButton(text="⬅️ Back", callback_data="back_adm_panel")]
+      [InlineKeyboardButton(text="⬅️ Back to Admin", callback_data="back_adm_panel")]
   )
   await callback.message.edit_text(
       "দাম বদলাতে চাপুন:", reply_markup=InlineKeyboardMarkup(inline_keyboard=kb)
@@ -757,7 +900,9 @@ async def cb_edp(callback: CallbackQuery):
     return
   plid = int(callback.data.split("_", 1)[1])
   admin_states[ADMIN_ID] = {"step": "edit_price", "plid": plid}
-  await callback.message.answer("নতুন দাম লিখুন:")
+  await callback.message.answer(
+      "নতুন দাম লিখুন:", reply_markup=back_to_admin_kb()
+  )
   await callback.answer()
 
 
@@ -773,7 +918,7 @@ async def cb_delmenu(callback: CallbackQuery):
       for r in prods
   ]
   kb.append(
-      [InlineKeyboardButton(text="⬅️ Back", callback_data="back_adm_panel")]
+      [InlineKeyboardButton(text="⬅️ Back to Admin", callback_data="back_adm_panel")]
   )
   await callback.message.edit_text(
       "ডিলিট করতে প্রোডাক্ট বাছুন:",
@@ -793,12 +938,7 @@ async def cb_delp(callback: CallbackQuery):
   conn.commit()
   conn.close()
   await callback.message.edit_text(
-      "🗑 ডিলিট হয়েছে।",
-      reply_markup=InlineKeyboardMarkup(
-          inline_keyboard=[[
-              InlineKeyboardButton(text="⬅️ Back", callback_data="back_adm_panel")
-          ]]
-      ),
+      "🗑 ডিলিট হয়েছে।", reply_markup=back_to_admin_kb()
   )
   await callback.answer()
 
@@ -816,7 +956,8 @@ async def cb_resetall(callback: CallbackQuery):
   conn.close()
   seed_default_catalog(force=True)
   await callback.message.answer(
-      "💥 রিসেট হয়ে ডিফল্ট ক্যাটালগ আবার লোড হয়েছে!"
+      "💥 রিসেট হয়ে ডিফল্ট ক্যাটালগ আবার লোড হয়েছে!",
+      reply_markup=back_to_admin_kb(),
   )
   await callback.answer()
 
@@ -834,7 +975,9 @@ async def cb_restore(callback: CallbackQuery):
   if callback.from_user.id != ADMIN_ID:
     return
   admin_states[ADMIN_ID] = {"step": "wait_restore_file"}
-  await callback.message.answer("♻️ ব্যাকআপ .json ফাইলটি পাঠান।")
+  await callback.message.answer(
+      "♻️ ব্যাকআপ .json ফাইলটি পাঠান।", reply_markup=back_to_admin_kb()
+  )
   await callback.answer()
 
 
@@ -849,7 +992,11 @@ async def cb_paynums(callback: CallbackQuery):
               InlineKeyboardButton(text="📱 Set bKash", callback_data="sp_bkash"),
               InlineKeyboardButton(text="📱 Set Nagad", callback_data="sp_nagad"),
           ],
-          [InlineKeyboardButton(text="⬅️ Back", callback_data="back_adm_panel")],
+          [
+              InlineKeyboardButton(
+                  text="⬅️ Back to Admin", callback_data="back_adm_panel"
+              )
+          ],
       ]
   )
   await callback.message.edit_text(
@@ -866,7 +1013,9 @@ async def cb_sp(callback: CallbackQuery):
     return
   m = "bkash" if callback.data == "sp_bkash" else "nagad"
   admin_states[ADMIN_ID] = {"step": "set_pay", "method": m}
-  await callback.message.answer(f"নতুন {m} নম্বর লিখুন:")
+  await callback.message.answer(
+      f"নতুন {m} নম্বর লিখুন:", reply_markup=back_to_admin_kb()
+  )
   await callback.answer()
 
 
@@ -882,6 +1031,7 @@ async def cb_report(callback: CallbackQuery):
   await callback.message.answer(
       f"📊 Approved: <b>{sales[0]}</b> | Total: <b>৳{sales[1]:.0f}</b>",
       parse_mode="HTML",
+      reply_markup=back_to_admin_kb(),
   )
   await callback.answer()
 
@@ -891,7 +1041,9 @@ async def cb_broadcast(callback: CallbackQuery):
   if callback.from_user.id != ADMIN_ID:
     return
   admin_states[ADMIN_ID] = {"step": "broadcast"}
-  await callback.message.answer("Broadcast মেসেজ লিখুন:")
+  await callback.message.answer(
+      "Broadcast মেসেজ লিখুন:", reply_markup=back_to_admin_kb()
+  )
   await callback.answer()
 
 
@@ -909,7 +1061,10 @@ async def cb_orders(callback: CallbackQuery):
   ).fetchall()
   conn.close()
   if not rows:
-    await callback.answer("Pending অর্ডার নেই", show_alert=True)
+    await callback.message.edit_text(
+        "Pending অর্ডার নেই।", reply_markup=back_to_admin_kb()
+    )
+    await callback.answer()
     return
   for r in rows:
     txt = f"📥 <b>Order #{r['id']}</b> | ID: <code>{r['user_id']}</code>\n📦 {r['name']} ({r['duration']}) — <b>৳{r['final_amount']:.0f}</b>\n💳 {r['trx_id'] or 'Screenshot'}"
@@ -924,6 +1079,9 @@ async def cb_orders(callback: CallbackQuery):
       await callback.message.answer(
           txt, parse_mode="HTML", reply_markup=order_approve_kb(r["id"])
       )
+  await callback.message.answer(
+      "⬆️ উপরের অর্ডারগুলো চেক করুন:", reply_markup=back_to_admin_kb()
+  )
   await callback.answer()
 
 
@@ -933,7 +1091,10 @@ async def cb_reqapp(callback: CallbackQuery):
     return
   oid = int(callback.data.split("_", 1)[1])
   admin_states[ADMIN_ID] = {"step": "approve_key", "oid": oid}
-  await callback.message.answer(f"🔑 Order #{oid} এর পাসওয়ার্ড / Key লিখে পাঠান:")
+  await callback.message.answer(
+      f"🔑 Order #{oid} এর পাসওয়ার্ড / Key লিখে পাঠান:",
+      reply_markup=back_to_admin_kb(),
+  )
   await callback.answer()
 
 
@@ -958,12 +1119,24 @@ async def cb_rej(callback: CallbackQuery):
 @dp.message(F.text.in_(["🌐 ভাষা পরিবর্তন", "🌐 Change Language"]))
 async def btn_lang(message: Message):
   kb = InlineKeyboardMarkup(
-      inline_keyboard=[[
-          InlineKeyboardButton(text="🇧🇩 বাংলা", callback_data="lang_bn"),
-          InlineKeyboardButton(text="🇬🇧 English", callback_data="lang_en"),
-      ]]
+      inline_keyboard=[
+          [
+              InlineKeyboardButton(text="🇧🇩 বাংলা", callback_data="lang_bn"),
+              InlineKeyboardButton(text="🇬🇧 English", callback_data="lang_en"),
+          ],
+          [InlineKeyboardButton(text="❌ Close", callback_data="close_menu")],
+      ]
   )
   await message.answer("ভাষা বেছে নিন:", reply_markup=kb)
+
+
+@dp.callback_query(F.data == "close_menu")
+async def cb_close_menu(callback: CallbackQuery):
+  try:
+    await callback.message.delete()
+  except Exception:
+    pass
+  await callback.answer()
 
 
 @dp.callback_query(F.data.startswith("lang_"))
@@ -1019,26 +1192,78 @@ async def btn_orders(message: Message):
 @dp.message(F.text.in_(["🛒 পাসওয়ার্ড কিনুন", "🛒 Buy Keys"]))
 async def btn_buy(message: Message):
   conn = get_conn()
-  prods = conn.execute(
-      "SELECT id, name, category FROM products ORDER BY id"
-  ).fetchall()
+  cats = [
+      (r["category"] or "ALL").strip().upper()
+      for r in conn.execute(
+          "SELECT DISTINCT category FROM products ORDER BY id"
+      ).fetchall()
+  ]
+  total_prods = conn.execute("SELECT COUNT(*) FROM products").fetchone()[0]
   conn.close()
-  if not prods:
+  if total_prods == 0:
     await message.answer("এখন কোনো প্রোডাক্ট নেই।")
     return
+  await message.answer(
+      "🗂 <b>ক্যাটাগরি সিলেক্ট করুন:</b>",
+      parse_mode="HTML",
+      reply_markup=build_category_kb(cats),
+  )
+
+
+@dp.callback_query(F.data == "back_cats")
+async def cb_back_cats(callback: CallbackQuery):
+  user_states.pop(callback.from_user.id, None)
+  conn = get_conn()
+  cats = [
+      (r["category"] or "ALL").strip().upper()
+      for r in conn.execute(
+          "SELECT DISTINCT category FROM products ORDER BY id"
+      ).fetchall()
+  ]
+  conn.close()
+  await callback.message.edit_text(
+      "🗂 <b>ক্যাটাগরি সিলেক্ট করুন:</b>",
+      parse_mode="HTML",
+      reply_markup=build_category_kb(cats),
+  )
+  await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("cat_"))
+async def cb_category(callback: CallbackQuery):
+  cat_key = callback.data.split("_", 1)[1].strip().upper()
+  conn = get_conn()
+  if cat_key == "ALL":
+    prods = conn.execute(
+        "SELECT id, name, category FROM products ORDER BY id"
+    ).fetchall()
+  else:
+    prods = conn.execute(
+        "SELECT id, name, category FROM products WHERE UPPER(COALESCE(category,'ALL')) = ? ORDER BY id",
+        (cat_key,),
+    ).fetchall()
+  conn.close()
+  if not prods:
+    await callback.answer("এই ক্যাটাগরিতে প্রোডাক্ট নেই", show_alert=True)
+    return
+  label = CATEGORY_LABELS.get(cat_key, f"📂 {cat_key.replace('_', ' ')}")
   kb = [
       [
           InlineKeyboardButton(
-              text=f"🔹 {r['name']} [{r['category']}]",
-              callback_data=f"prod_{r['id']}",
+              text=f"🔹 {r['name']}", callback_data=f"prod_{r['id']}"
           )
       ]
       for r in prods
   ]
-  await message.answer(
-      "🛒 প্রোডাক্ট সিলেক্ট করুন:",
+  kb.append(
+      [InlineKeyboardButton(text="⬅️ Categories", callback_data="back_cats")]
+  )
+  await callback.message.edit_text(
+      f"{html.escape(label)}\n🛒 <b>প্রোডাক্ট সিলেক্ট করুন:</b>",
+      parse_mode="HTML",
       reply_markup=InlineKeyboardMarkup(inline_keyboard=kb),
   )
+  await callback.answer()
 
 
 @dp.callback_query(F.data.startswith("prod_"))
@@ -1056,6 +1281,7 @@ async def cb_prod(callback: CallbackQuery):
   if not p or not plans:
     await callback.answer("প্ল্যান নেই", show_alert=True)
     return
+  cat_key = (p["category"] or "ALL").strip().upper()
   kb = []
   for pl in plans:
     bonus_txt = f" • {pl['bonus']}" if pl["bonus"] else ""
@@ -1065,8 +1291,14 @@ async def cb_prod(callback: CallbackQuery):
             callback_data=f"plan_{pl['id']}",
         )
     ])
+  kb.append([
+      InlineKeyboardButton(
+          text="⬅️ Back to Category", callback_data=f"cat_{cat_key}"
+      ),
+      InlineKeyboardButton(text="🗂 Categories", callback_data="back_cats"),
+  ])
   await callback.message.edit_text(
-      f"📦 <b>{html.escape(p['name'])}</b> ({html.escape(p['category'])})",
+      f"📦 <b>{html.escape(p['name'])}</b> ({html.escape(cat_key)})",
       parse_mode="HTML",
       reply_markup=InlineKeyboardMarkup(inline_keyboard=kb),
   )
@@ -1079,7 +1311,7 @@ async def cb_plan(callback: CallbackQuery):
   uid = callback.from_user.id
   conn = get_conn()
   row = conn.execute(
-      "SELECT p.name, pl.duration, pl.price FROM plans pl JOIN products p ON pl.product_id=p.id WHERE pl.id=?",
+      "SELECT p.id AS pid, p.name, pl.duration, pl.price FROM plans pl JOIN products p ON pl.product_id=p.id WHERE pl.id=?",
       (plid,),
   ).fetchone()
   if not row:
@@ -1101,10 +1333,19 @@ async def cb_plan(callback: CallbackQuery):
       "duration": row["duration"],
       "amount": fp,
   }
+  pay_kb = InlineKeyboardMarkup(
+      inline_keyboard=[[
+          InlineKeyboardButton(
+              text="⬅️ Back to Plans", callback_data=f"prod_{row['pid']}"
+          ),
+          InlineKeyboardButton(text="🗂 Categories", callback_data="back_cats"),
+      ]]
+  )
   await callback.message.edit_text(
       f"🛒 <b>অর্ডার #{oid}</b>\n📦 {row['name']} ({row['duration']})\n\n{build_bd_payment_block(fp)}",
       parse_mode="HTML",
       link_preview_options=NO_PREVIEW,
+      reply_markup=pay_kb,
   )
   await callback.answer()
 
@@ -1127,11 +1368,14 @@ async def handle_all(message: Message):
         restored = import_full_backup_payload(data)
         admin_states.pop(uid, None)
         await message.answer(
-            f"✅ Restore Done! Users: {restored['users']} | Products: {restored['products']} | Plans: {restored['plans']} | Orders: {restored['orders']}"
+            f"✅ Restore Done! Users: {restored['users']} | Products: {restored['products']} | Plans: {restored['plans']} | Orders: {restored['orders']}",
+            reply_markup=back_to_admin_kb(),
         )
       except Exception as exc:
         logger.warning("Restore failed: %s", exc)
-        await message.answer("❌ রিস্টোর ব্যর্থ হয়েছে।")
+        await message.answer(
+            "❌ রিস্টোর ব্যর্থ হয়েছে।", reply_markup=back_to_admin_kb()
+        )
       return
 
     if step == "addplan_raw" and txt:
@@ -1147,9 +1391,17 @@ async def handle_all(message: Message):
         conn.commit()
         conn.close()
         admin_states.pop(uid, None)
-        await message.answer(f"✅ {dur} — <b>৳{pr:.0f}</b>", parse_mode="HTML")
+        await message.answer(
+            f"✅ {dur} — <b>৳{pr:.0f}</b>",
+            parse_mode="HTML",
+            reply_markup=back_to_admin_kb(),
+        )
       else:
-        await message.answer("❌ সঠিক ফরম্যাটে দিন: <code>7 DAYS 300</code>", parse_mode="HTML")
+        await message.answer(
+            "❌ সঠিক ফরম্যাটে দিন: <code>7 DAYS 300</code>",
+            parse_mode="HTML",
+            reply_markup=back_to_admin_kb(),
+        )
       return
 
     if step == "edit_price":
@@ -1161,16 +1413,24 @@ async def handle_all(message: Message):
         conn.close()
         admin_states.pop(uid, None)
         await message.answer(
-            f"✅ দাম আপডেট: <b>৳{pr:.0f}</b>", parse_mode="HTML"
+            f"✅ দাম আপডেট: <b>৳{pr:.0f}</b>",
+            parse_mode="HTML",
+            reply_markup=back_to_admin_kb(),
         )
       else:
-        await message.answer("❌ সঠিক দাম লিখুন।")
+        await message.answer(
+            "❌ সঠিক দাম লিখুন।", reply_markup=back_to_admin_kb()
+        )
       return
 
     if step == "set_pay" and len(txt) >= 4:
       update_payment_number(st["method"], txt)
       admin_states.pop(uid, None)
-      await message.answer(f"✅ নম্বর আপডেট: <code>{txt}</code>", parse_mode="HTML")
+      await message.answer(
+          f"✅ নম্বর আপডেট: <code>{txt}</code>",
+          parse_mode="HTML",
+          reply_markup=back_to_admin_kb(),
+      )
       return
 
     if step == "approve_key" and txt and bot:
@@ -1203,7 +1463,10 @@ async def handle_all(message: Message):
           pass
       conn.close()
       admin_states.pop(uid, None)
-      await message.answer(f"✅ Order #{oid} approved & key sent.")
+      await message.answer(
+          f"✅ Order #{oid} approved & key sent.",
+          reply_markup=back_to_admin_kb(),
+      )
       return
 
     if step == "broadcast" and txt and bot:
@@ -1221,7 +1484,9 @@ async def handle_all(message: Message):
           await asyncio.sleep(0.05)
         except Exception:
           pass
-      await message.answer(f"✅ Sent to {ok}/{len(users)}")
+      await message.answer(
+          f"✅ Sent to {ok}/{len(users)}", reply_markup=back_to_admin_kb()
+      )
       return
 
   if uid in user_states:
@@ -1263,12 +1528,17 @@ async def handle_all(message: Message):
 async def setup_commands():
   if not bot:
     return
-  cmds = [
+  user_cmds = [
+      BotCommand(command="start", description="মেনু খুলুন"),
+  ]
+  admin_cmds = [
       BotCommand(command="start", description="মেনু খুলুন"),
       BotCommand(command="admin", description="অ্যাডমিন প্যানেল"),
   ]
-  await bot.set_my_commands(cmds, scope=BotCommandScopeDefault())
-  await bot.set_my_commands(cmds, scope=BotCommandScopeChat(chat_id=ADMIN_ID))
+  await bot.set_my_commands(user_cmds, scope=BotCommandScopeDefault())
+  await bot.set_my_commands(
+      admin_cmds, scope=BotCommandScopeChat(chat_id=ADMIN_ID)
+  )
 
 
 async def health_handler(request: web.Request):
