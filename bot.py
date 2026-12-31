@@ -380,6 +380,7 @@ def reseller_menu_kb():
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="➕ Add Reseller by ID", callback_data="res_add")],
         [InlineKeyboardButton(text="💰 Set Reseller Price", callback_data="res_setprice")],
+        [InlineKeyboardButton(text="📋 Bulk Price Update", callback_data="res_bulkprice")],
         [InlineKeyboardButton(text="➖ Remove Reseller", callback_data="res_remove")],
         [InlineKeyboardButton(text="⬅️ Back to Admin", callback_data="back_adm_panel")],
     ])
@@ -428,6 +429,67 @@ def parse_bulk_products(raw):
         if name and plans:
             parsed.append((name[:100], category[:40] or "ALL", plans))
     return parsed, errors
+
+
+def parse_reseller_price_sheet(raw):
+    """Parse PRODUCT/CATEGORY/Duration=price blocks for reseller-only prices."""
+    blocks = re.split(r"(?im)(?=^\s*PRODUCT\s*:)", (raw or "").strip())
+    parsed, errors = [], []
+    for block_no, block in enumerate(blocks, 1):
+        if not block.strip():
+            continue
+        name, category, plans = "", "", []
+        for line_no, raw_line in enumerate(block.splitlines(), 1):
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if re.match(r"^PRODUCT\s*:", line, re.I):
+                name = line.split(":", 1)[1].strip()
+            elif re.match(r"^CATEGORY\s*:", line, re.I):
+                category = line.split(":", 1)[1].strip().upper().replace(" ", "_")
+            elif "=" in line:
+                duration_text, price_text = line.split("=", 1)
+                duration = canon_duration(duration_text)
+                price = parse_clean_price(price_text)
+                if not duration or price <= 0:
+                    errors.append(f"Block {block_no}, line {line_no}: invalid duration/price")
+                else:
+                    plans.append((duration, price))
+            else:
+                errors.append(f"Block {block_no}, line {line_no}: unrecognized line")
+        if not name:
+            errors.append(f"Block {block_no}: PRODUCT name missing")
+        if not plans:
+            errors.append(f"Block {block_no}: no valid prices")
+        if name and plans:
+            parsed.append((name[:100], category, plans))
+    return parsed, errors
+
+
+def save_reseller_price_sheet(reseller_id, products):
+    updated, missing_products, missing_plans = 0, [], []
+    with get_conn() as conn:
+        if not conn.execute("SELECT 1 FROM resellers WHERE user_id=?", (reseller_id,)).fetchone():
+            raise ValueError("Reseller not found")
+        for name, category, plans in products:
+            query = "SELECT id FROM products WHERE UPPER(name)=UPPER(?)"
+            params = [name]
+            if category:
+                query += " AND UPPER(COALESCE(category,''))=UPPER(?)"
+                params.append(category)
+            product = conn.execute(query, params).fetchone()
+            if not product:
+                missing_products.append(name)
+                continue
+            for duration, price in plans:
+                plan = conn.execute("SELECT id FROM plans WHERE product_id=? AND UPPER(duration)=UPPER(?)", (product["id"], duration)).fetchone()
+                if not plan:
+                    missing_plans.append(f"{name} — {duration}")
+                    continue
+                conn.execute("INSERT INTO reseller_prices(user_id,plan_id,price) VALUES(?,?,?) ON CONFLICT(user_id,plan_id) DO UPDATE SET price=excluded.price", (reseller_id, plan["id"], price))
+                updated += 1
+        conn.commit()
+    return updated, missing_products, missing_plans
 
 
 def save_products_batch(products):
@@ -547,6 +609,62 @@ async def cb_rsp_plan(callback: CallbackQuery):
     _, _, rid, plan_id = callback.data.split("_")
     admin_states[ADMIN_ID] = {"step": "res_set_price", "reseller_id": int(rid), "plan_id": int(plan_id)}
     await callback.message.answer(f"Reseller <code>{rid}</code>-এর জন্য নতুন দাম পাঠাও (শুধু সংখ্যা, যেমন 250):", parse_mode="HTML", reply_markup=back_to_admin_kb())
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "res_bulkprice")
+async def cb_res_bulkprice(callback: CallbackQuery):
+    if callback.from_user.id != ADMIN_ID:
+        return
+    with get_conn() as conn:
+        rows = conn.execute("SELECT user_id FROM resellers ORDER BY user_id").fetchall()
+    if not rows:
+        await callback.answer("আগে Reseller যোগ করো।", show_alert=True)
+        return
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=f"👤 {r['user_id']}", callback_data=f"resbp_user_{r['user_id']}")] for r in rows] + [[InlineKeyboardButton(text="⬅️ Back", callback_data="adm_resellers")]])
+    await callback.message.edit_text("একসঙ্গে দাম আপডেট করার জন্য Reseller বেছে নাও:", reply_markup=kb)
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("resbp_user_"))
+async def cb_resbp_user(callback: CallbackQuery):
+    if callback.from_user.id != ADMIN_ID:
+        return
+    rid = int(callback.data.rsplit("_", 1)[1])
+    admin_states[ADMIN_ID] = {"step": "res_bulk_input", "reseller_id": rid}
+    sample = ("<b>Bulk Reseller Price Format</b>\nনির্বাচিত Reseller-এর জন্য পুরো তালিকা পাঠাও।\n\n"
+              "<pre>PRODUCT: TEST PANEL 1\nCATEGORY: NON_ROOT\n1 DAY = 50\n7 DAYS = 150\n15 DAYS = 250\n30 DAYS = 400\n\n"
+              "PRODUCT: TEST PANEL 2\nCATEGORY: ROOT\n1 DAY = 60\n7 DAYS = 180\n30 DAYS = 450</pre>\n"
+              "শুধু ওই Reseller-এর দাম আপডেট হবে; সাধারণ দাম অপরিবর্তিত থাকবে। PRODUCT নাম ও Duration আগের Catalog-এর সঙ্গে মিলতে হবে।")
+    await callback.message.answer(sample, parse_mode="HTML", reply_markup=back_to_admin_kb())
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "resbulk_save")
+async def cb_resbulk_save(callback: CallbackQuery):
+    if callback.from_user.id != ADMIN_ID:
+        return
+    state = admin_states.get(ADMIN_ID, {})
+    if state.get("step") != "res_bulk_confirm":
+        await callback.answer("এই Preview আর সক্রিয় নেই। আবার শুরু করো।", show_alert=True)
+        return
+    updated, missing_products, missing_plans = save_reseller_price_sheet(state["reseller_id"], state["products"])
+    admin_states.pop(ADMIN_ID, None)
+    report = f"✅ Reseller <code>{state['reseller_id']}</code>-এর {updated}টি দাম আপডেট হয়েছে।"
+    if missing_products:
+        report += "\n\n❗ Product পাওয়া যায়নি: " + ", ".join(html.escape(x) for x in missing_products[:15])
+    if missing_plans:
+        report += "\n\n❗ Plan পাওয়া যায়নি: " + ", ".join(html.escape(x) for x in missing_plans[:20])
+    await callback.message.edit_text(report, parse_mode="HTML", reply_markup=reseller_menu_kb())
+    await callback.answer("Bulk update complete")
+
+
+@dp.callback_query(F.data == "resbulk_cancel")
+async def cb_resbulk_cancel(callback: CallbackQuery):
+    if callback.from_user.id != ADMIN_ID:
+        return
+    admin_states.pop(ADMIN_ID, None)
+    await callback.message.edit_text("Bulk Price Update বাতিল হয়েছে।", reply_markup=reseller_menu_kb())
     await callback.answer()
 
 
@@ -851,13 +969,21 @@ async def btn_orders(message: Message):
 
 @dp.message(F.text.in_({"🛒 পাসওয়ার্ড কিনুন", "🛒 Buy Keys"}))
 async def btn_buy(message: Message):
-    await message.answer("🗂 <b>ক্যাটাগরি সিলেক্ট করুন:</b>", parse_mode="HTML", reply_markup=build_category_kb(get_categories()))
+    if is_reseller(message.from_user.id):
+        heading = "🤝 <b>RESELLER DASHBOARD</b>\n🗂 <b>ক্যাটাগরি সিলেক্ট করুন:</b>"
+    else:
+        heading = "🗂 <b>ক্যাটাগরি সিলেক্ট করুন:</b>"
+    await message.answer(heading, parse_mode="HTML", reply_markup=build_category_kb(get_categories()))
 
 
 @dp.callback_query(F.data == "back_cats")
 async def cb_back_cats(callback: CallbackQuery):
     user_states.pop(callback.from_user.id, None)
-    await callback.message.edit_text("🗂 <b>ক্যাটাগরি সিলেক্ট করুন:</b>", parse_mode="HTML", reply_markup=build_category_kb(get_categories()))
+    if is_reseller(callback.from_user.id):
+        heading = "🤝 <b>RESELLER DASHBOARD</b>\n🗂 <b>ক্যাটাগরি সিলেক্ট করুন:</b>"
+    else:
+        heading = "🗂 <b>ক্যাটাগরি সিলেক্ট করুন:</b>"
+    await callback.message.edit_text(heading, parse_mode="HTML", reply_markup=build_category_kb(get_categories()))
     await callback.answer()
 
 
@@ -875,7 +1001,11 @@ async def cb_category(callback: CallbackQuery):
     rows = [[InlineKeyboardButton(text=f"🔹 {p['name'][:55]}", callback_data=f"prod_{p['id']}")] for p in products]
     rows.append([InlineKeyboardButton(text="⬅️ Back to Categories", callback_data="back_cats")])
     label = CATEGORY_LABELS.get(cat, f"📂 {cat.replace('_',' ')}")
-    await callback.message.edit_text(f"{html.escape(label)}\n🛒 <b>প্রোডাক্ট সিলেক্ট করুন:</b>", parse_mode="HTML", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+    if is_reseller(callback.from_user.id):
+        heading = "🤝 <b>RESELLER DASHBOARD</b>\n"
+    else:
+        heading = ""
+    await callback.message.edit_text(f"{heading}{html.escape(label)}\n🛒 <b>প্রোডাক্ট সিলেক্ট করুন:</b>", parse_mode="HTML", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
     await callback.answer()
 
 
@@ -942,12 +1072,50 @@ async def handle_all(message: Message):
                 if reseller_id <= 0:
                     raise ValueError
                 with get_conn() as conn:
-                    conn.execute("INSERT OR IGNORE INTO resellers(user_id,added_at) VALUES(?,?)", (reseller_id, now_str()))
+                    cur = conn.execute("INSERT OR IGNORE INTO resellers(user_id,added_at) VALUES(?,?)", (reseller_id, now_str()))
+                    newly_added = cur.rowcount > 0
                     conn.commit()
                 admin_states.pop(uid, None)
                 await message.answer(f"✅ <code>{reseller_id}</code> এখন Reseller।", parse_mode="HTML", reply_markup=back_to_admin_kb())
+                if newly_added and bot:
+                    reseller_notice = (
+                        "🎉 অভিনন্দন! আপনাকে আমাদের Reseller Program-এ যুক্ত করা হয়েছে।\n\n"
+                        "এখন থেকে বটের ক্যাটাগরি সিলেকশন পেজে <b>RESELLER DASHBOARD</b> দেখতে পাবেন। "
+                        "আপনার জন্য নির্ধারিত Reseller Price-এ প্রোডাক্ট ও প্ল্যান দেখতে পারবেন।\n\n"
+                        "Welcome! You have been added to our Reseller Program.\n\n"
+                        "You will now see <b>RESELLER DASHBOARD</b> when selecting product categories and can view the reseller prices assigned to your account.\n\n"
+                        "ধন্যবাদ / Thank you!"
+                    )
+                    try:
+                        await bot.send_message(reseller_id, reseller_notice, parse_mode="HTML")
+                    except Exception:
+                        logger.info("Reseller %s was added, but notification could not be delivered (user may not have started the bot).", reseller_id)
             except ValueError:
                 await message.answer("❌ সঠিক Telegram numeric ID পাঠাও।", reply_markup=back_to_admin_kb())
+            return
+
+        if step == "res_bulk_input" and text:
+            products, errors = parse_reseller_price_sheet(text)
+            if errors or not products:
+                detail = "\n".join(f"• {html.escape(e)}" for e in errors[:12])
+                await message.answer("❌ Format-এ সমস্যা আছে:\n" + (detail or "কোনো Product পাওয়া যায়নি।") + "\nফরম্যাট ঠিক করে আবার পাঠাও।", parse_mode="HTML", reply_markup=back_to_admin_kb())
+                return
+            preview_lines = []
+            for name, category, plans in products:
+                cat_text = f" [{html.escape(category)}]" if category else ""
+                prices = ", ".join(f"{html.escape(d)}: ৳{price:.0f}" for d, price in plans)
+                preview_lines.append(f"📦 <b>{html.escape(name)}</b>{cat_text}\n   {prices}")
+            state["step"] = "res_bulk_confirm"
+            state["products"] = products
+            kb = InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="✅ Confirm Bulk Update", callback_data="resbulk_save")],
+                [InlineKeyboardButton(text="❌ Cancel", callback_data="resbulk_cancel")],
+            ])
+            await message.answer(f"Reseller ID: <code>{state['reseller_id']}</code>\nশুধু এই Reseller-এর দামগুলো আপডেট হবে:\n\n" + "\n\n".join(preview_lines), parse_mode="HTML", reply_markup=kb)
+            return
+
+        if step == "res_bulk_confirm":
+            await message.answer("আগের Preview-এর Confirm অথবা Cancel বাটন চাপো।")
             return
 
         if step == "res_set_price" and text:
