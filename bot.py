@@ -30,7 +30,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(
 logger = logging.getLogger("zoro404_bot")
 
 # IMPORTANT: Set BOT_TOKEN in your hosting environment. Never hard-code a real token.
-BOT_TOKEN = os.getenv("BOT_TOKEN", "9211572979:AAH1M4MhW2WgamiisL_CCJDRAOyvRbnRQV0").strip()
+BOT_TOKEN = "9211572979:AAH1M4MhW2WgamiisL_CCJDRAOyvRbnRQV0"  # এখানে নিজের আসল BotFather token বসান
 ADMIN_ID = int(os.getenv("ADMIN_ID", "8524854849"))
 SUPPORT_HANDLE = os.getenv("SUPPORT_HANDLE", "@ZORO_BROTHER").strip()
 WHATSAPP_NUMBER = os.getenv("WHATSAPP_NUMBER", "01778878676").strip()
@@ -236,6 +236,8 @@ def init_db():
             trx_id TEXT DEFAULT '',proof_photo_id TEXT DEFAULT '',delivered_key TEXT DEFAULT '',
             final_amount REAL DEFAULT 0,status TEXT DEFAULT 'pending_payment',created_at TEXT DEFAULT '')""")
         conn.execute("CREATE TABLE IF NOT EXISTS payment_settings(id INTEGER PRIMARY KEY CHECK(id=1),bkash TEXT DEFAULT '',nagad TEXT DEFAULT '')")
+        conn.execute("CREATE TABLE IF NOT EXISTS resellers(user_id INTEGER PRIMARY KEY, added_at TEXT DEFAULT '')")
+        conn.execute("CREATE TABLE IF NOT EXISTS reseller_prices(user_id INTEGER NOT NULL, plan_id INTEGER NOT NULL, price REAL NOT NULL, PRIMARY KEY(user_id,plan_id), FOREIGN KEY(user_id) REFERENCES resellers(user_id) ON DELETE CASCADE)")
         conn.execute("INSERT OR IGNORE INTO payment_settings(id,bkash,nagad) VALUES(1,?,?)", (DEFAULT_BKASH, DEFAULT_NAGAD))
         conn.commit()
     seed_default_catalog(False)
@@ -249,6 +251,8 @@ def export_full_backup_payload():
             tables[table], counts[table] = rows, len(rows)
         payment = conn.execute("SELECT * FROM payment_settings WHERE id=1").fetchone()
         tables["payment_settings"] = [dict(payment)] if payment else []
+        tables["resellers"] = [dict(r) for r in conn.execute("SELECT * FROM resellers ORDER BY user_id")]
+        tables["reseller_prices"] = [dict(r) for r in conn.execute("SELECT * FROM reseller_prices ORDER BY user_id,plan_id")]
     return {"version": "zoro404_backup_v18", "exported_at": now_str(), "counts": counts, "tables": tables}
 
 
@@ -258,7 +262,7 @@ def import_full_backup_payload(payload):
     with get_conn() as conn:
         try:
             conn.execute("BEGIN IMMEDIATE")
-            for table in ("orders", "plans", "products", "users"):
+            for table in ("reseller_prices", "resellers", "orders", "plans", "products", "users"):
                 conn.execute(f"DELETE FROM {table}")
             for p in tables.get("products", []):
                 conn.execute("INSERT INTO products(id,name,category) VALUES(?,?,?)", (int(p["id"]), p["name"], p.get("category") or "ALL"))
@@ -272,6 +276,10 @@ def import_full_backup_payload(payload):
             for o in tables.get("orders", []):
                 conn.execute("INSERT INTO orders(id,user_id,plan_id,trx_id,proof_photo_id,delivered_key,final_amount,status,created_at) VALUES(?,?,?,?,?,?,?,?,?)", (int(o["id"]), int(o["user_id"]), int(o["plan_id"]), o.get("trx_id") or "", o.get("proof_photo_id") or "", o.get("delivered_key") or "", float(o.get("final_amount") or 0), o.get("status") or "pending", o.get("created_at") or now_str()))
                 restored["orders"] += 1
+            for r in tables.get("resellers", []):
+                conn.execute("INSERT INTO resellers(user_id,added_at) VALUES(?,?)", (int(r["user_id"]), r.get("added_at") or now_str()))
+            for r in tables.get("reseller_prices", []):
+                conn.execute("INSERT INTO reseller_prices(user_id,plan_id,price) VALUES(?,?,?)", (int(r["user_id"]), int(r["plan_id"]), float(r["price"])))
             pay = tables.get("payment_settings", [])
             if pay:
                 p = pay[0]
@@ -330,6 +338,7 @@ def admin_panel_kb():
         [InlineKeyboardButton(text="⚡ Quick / Bulk Add", callback_data="adm_quickadd")],
         [InlineKeyboardButton(text="🌱 Re-Seed Default", callback_data="adm_reseed"), InlineKeyboardButton(text="✏️ Edit Price", callback_data="adm_editplan")],
         [InlineKeyboardButton(text="⏱ Add Plan", callback_data="adm_addplan"), InlineKeyboardButton(text="🗑 Del Item", callback_data="adm_delmenu")],
+        [InlineKeyboardButton(text="🤝 Reseller Program", callback_data="adm_resellers")],
         [InlineKeyboardButton(text="📋 Pending Orders", callback_data="adm_orders"), InlineKeyboardButton(text="💳 Payment Nos", callback_data="adm_paynums")],
         [InlineKeyboardButton(text="📊 Sales Report", callback_data="adm_report"), InlineKeyboardButton(text="📢 Broadcast", callback_data="adm_broadcast")],
         [InlineKeyboardButton(text="💾 Backup", callback_data="adm_backup"), InlineKeyboardButton(text="♻️ Restore JSON", callback_data="adm_restore")],
@@ -354,6 +363,26 @@ def get_categories():
     with get_conn() as conn:
         cats = [r[0] for r in conn.execute("SELECT DISTINCT UPPER(COALESCE(category,'ALL')) FROM products ORDER BY category")]
     return cats or ["ALL"]
+
+
+def is_reseller(uid):
+    with get_conn() as conn:
+        return conn.execute("SELECT 1 FROM resellers WHERE user_id=?", (uid,)).fetchone() is not None
+
+
+def get_user_plan_price(uid, plan_id, base_price):
+    with get_conn() as conn:
+        row = conn.execute("SELECT price FROM reseller_prices WHERE user_id=? AND plan_id=?", (uid, plan_id)).fetchone()
+    return float(row["price"]) if row else float(base_price)
+
+
+def reseller_menu_kb():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="➕ Add Reseller by ID", callback_data="res_add")],
+        [InlineKeyboardButton(text="💰 Set Reseller Price", callback_data="res_setprice")],
+        [InlineKeyboardButton(text="➖ Remove Reseller", callback_data="res_remove")],
+        [InlineKeyboardButton(text="⬅️ Back to Admin", callback_data="back_adm_panel")],
+    ])
 
 
 def order_approve_kb(oid):
@@ -458,6 +487,94 @@ async def cb_back_adm(callback: CallbackQuery):
     admin_states.pop(ADMIN_ID, None)
     await callback.message.edit_text("🛠 <b>ADMIN MANAGER</b>", parse_mode="HTML", reply_markup=admin_panel_kb())
     await callback.answer()
+
+
+@dp.callback_query(F.data == "adm_resellers")
+async def cb_resellers(callback: CallbackQuery):
+    if callback.from_user.id != ADMIN_ID:
+        return
+    with get_conn() as conn:
+        count = conn.execute("SELECT COUNT(*) FROM resellers").fetchone()[0]
+        ids = conn.execute("SELECT user_id FROM resellers ORDER BY user_id LIMIT 15").fetchall()
+    listing = "\n".join(f"• <code>{r['user_id']}</code>" for r in ids) or "এখনো কোনো Reseller নেই।"
+    await callback.message.edit_text(f"🤝 <b>RESELLER MANAGER</b>\nমোট Reseller: <b>{count}</b>\n\n{listing}", parse_mode="HTML", reply_markup=reseller_menu_kb())
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "res_add")
+async def cb_res_add(callback: CallbackQuery):
+    if callback.from_user.id != ADMIN_ID:
+        return
+    admin_states[ADMIN_ID] = {"step": "res_add_id"}
+    await callback.message.answer("যে ইউজারকে Reseller বানাতে চাও তার Telegram numeric ID পাঠাও।", reply_markup=back_to_admin_kb())
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "res_setprice")
+async def cb_res_setprice(callback: CallbackQuery):
+    if callback.from_user.id != ADMIN_ID:
+        return
+    with get_conn() as conn:
+        rows = conn.execute("SELECT user_id FROM resellers ORDER BY user_id").fetchall()
+    if not rows:
+        await callback.answer("আগে Reseller যোগ করো।", show_alert=True)
+        return
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=f"👤 {r['user_id']}", callback_data=f"rsp_user_{r['user_id']}")] for r in rows] + [[InlineKeyboardButton(text="⬅️ Back", callback_data="adm_resellers")]])
+    await callback.message.edit_text("যার দাম সেট করবে সেই Reseller বেছে নাও:", reply_markup=kb)
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("rsp_user_"))
+async def cb_rsp_user(callback: CallbackQuery):
+    if callback.from_user.id != ADMIN_ID:
+        return
+    rid = int(callback.data.rsplit("_", 1)[1])
+    with get_conn() as conn:
+        plans = conn.execute("SELECT pl.id,p.name,pl.duration,pl.price FROM plans pl JOIN products p ON p.id=pl.product_id ORDER BY p.name,pl.id LIMIT 90").fetchall()
+    if not plans:
+        await callback.answer("কোনো Plan নেই।", show_alert=True)
+        return
+    rows = [[InlineKeyboardButton(text=f"{p['name'][:18]} | {p['duration']} (৳{p['price']:.0f})", callback_data=f"rsp_plan_{rid}_{p['id']}")] for p in plans]
+    rows.append([InlineKeyboardButton(text="⬅️ Back", callback_data="adm_resellers")])
+    await callback.message.edit_text(f"Reseller ID: <code>{rid}</code>\nযে Plan-এর Reseller Price সেট করবে সেটি বেছে নাও:", parse_mode="HTML", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("rsp_plan_"))
+async def cb_rsp_plan(callback: CallbackQuery):
+    if callback.from_user.id != ADMIN_ID:
+        return
+    _, _, rid, plan_id = callback.data.split("_")
+    admin_states[ADMIN_ID] = {"step": "res_set_price", "reseller_id": int(rid), "plan_id": int(plan_id)}
+    await callback.message.answer(f"Reseller <code>{rid}</code>-এর জন্য নতুন দাম পাঠাও (শুধু সংখ্যা, যেমন 250):", parse_mode="HTML", reply_markup=back_to_admin_kb())
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "res_remove")
+async def cb_res_remove(callback: CallbackQuery):
+    if callback.from_user.id != ADMIN_ID:
+        return
+    with get_conn() as conn:
+        rows = conn.execute("SELECT user_id FROM resellers ORDER BY user_id").fetchall()
+    if not rows:
+        await callback.answer("কোনো Reseller নেই।", show_alert=True)
+        return
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=f"➖ Remove {r['user_id']}", callback_data=f"res_del_{r['user_id']}")] for r in rows] + [[InlineKeyboardButton(text="⬅️ Back", callback_data="adm_resellers")]])
+    await callback.message.edit_text("কাকে Reseller থেকে বাদ দেবে?", reply_markup=kb)
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("res_del_"))
+async def cb_res_del(callback: CallbackQuery):
+    if callback.from_user.id != ADMIN_ID:
+        return
+    rid = int(callback.data.rsplit("_", 1)[1])
+    with get_conn() as conn:
+        conn.execute("DELETE FROM reseller_prices WHERE user_id=?", (rid,))
+        conn.execute("DELETE FROM resellers WHERE user_id=?", (rid,))
+        conn.commit()
+    await callback.answer("Reseller removed", show_alert=True)
+    await cb_resellers(callback)
 
 
 @dp.callback_query(F.data == "adm_quickadd")
@@ -772,10 +889,12 @@ async def cb_prod(callback: CallbackQuery):
         await callback.answer("এই প্রোডাক্টে কোনো প্ল্যান নেই", show_alert=True)
         return
     rows = []
+    reseller = is_reseller(callback.from_user.id)
     for plan in plans:
         stock_tag = " • STOCK OUT" if int(plan["stock"] or 0) <= 0 else ""
         bonus = f" • {plan['bonus']}" if plan["bonus"] else ""
-        rows.append([InlineKeyboardButton(text=f"⏱ {plan['duration']} | ৳{plan['price']:.0f}{bonus}{stock_tag}", callback_data=f"plan_{plan['id']}")])
+        shown_price = get_user_plan_price(callback.from_user.id, plan["id"], plan["price"]) if reseller else float(plan["price"])
+        rows.append([InlineKeyboardButton(text=f"⏱ {plan['duration']} | ৳{shown_price:.0f}{bonus}{stock_tag}", callback_data=f"plan_{plan['id']}")])
     # Requested UI change: no category label and no Categories button here.
     # Only one Back button is shown beneath the product plans.
     rows.append([InlineKeyboardButton(text="⬅️ Back", callback_data="back_cats")])
@@ -796,7 +915,9 @@ async def cb_plan(callback: CallbackQuery):
         if int(row["stock"] or 0) <= 0:
             await callback.answer("এই প্ল্যানটি এখন Stock Out", show_alert=True)
             return
-        amount = float(row["price"])
+        base_amount = float(row["price"])
+        price_row = conn.execute("SELECT price FROM reseller_prices WHERE user_id=? AND plan_id=?", (uid, plan_id)).fetchone() if conn.execute("SELECT 1 FROM resellers WHERE user_id=?", (uid,)).fetchone() else None
+        amount = float(price_row["price"]) if price_row else base_amount
         cur = conn.execute("INSERT INTO orders(user_id,plan_id,final_amount,status,created_at) VALUES(?,?,?,'pending_payment',?)", (uid, plan_id, amount, now_str()))
         order_id = cur.lastrowid
         conn.commit()
@@ -814,6 +935,38 @@ async def handle_all(message: Message):
     if uid == ADMIN_ID and uid in admin_states:
         state = admin_states[uid]
         step = state.get("step")
+
+        if step == "res_add_id" and text:
+            try:
+                reseller_id = int(text)
+                if reseller_id <= 0:
+                    raise ValueError
+                with get_conn() as conn:
+                    conn.execute("INSERT OR IGNORE INTO resellers(user_id,added_at) VALUES(?,?)", (reseller_id, now_str()))
+                    conn.commit()
+                admin_states.pop(uid, None)
+                await message.answer(f"✅ <code>{reseller_id}</code> এখন Reseller।", parse_mode="HTML", reply_markup=back_to_admin_kb())
+            except ValueError:
+                await message.answer("❌ সঠিক Telegram numeric ID পাঠাও।", reply_markup=back_to_admin_kb())
+            return
+
+        if step == "res_set_price" and text:
+            price = parse_clean_price(text)
+            if price <= 0:
+                await message.answer("❌ সঠিক দাম লিখো, যেমন 250।")
+                return
+            with get_conn() as conn:
+                exists = conn.execute("SELECT 1 FROM resellers WHERE user_id=?", (state["reseller_id"],)).fetchone()
+                plan_exists = conn.execute("SELECT 1 FROM plans WHERE id=?", (state["plan_id"],)).fetchone()
+                if not exists or not plan_exists:
+                    admin_states.pop(uid, None)
+                    await message.answer("❌ Reseller বা Plan পাওয়া যায়নি।", reply_markup=back_to_admin_kb())
+                    return
+                conn.execute("INSERT INTO reseller_prices(user_id,plan_id,price) VALUES(?,?,?) ON CONFLICT(user_id,plan_id) DO UPDATE SET price=excluded.price", (state["reseller_id"], state["plan_id"], price))
+                conn.commit()
+            admin_states.pop(uid, None)
+            await message.answer(f"✅ Reseller <code>{state['reseller_id']}</code>-এর Plan Price ৳{price:.0f} সেট হয়েছে।", parse_mode="HTML", reply_markup=back_to_admin_kb())
+            return
 
         if step == "quickadd_preview" and text:
             products, errors = parse_bulk_products(text)
