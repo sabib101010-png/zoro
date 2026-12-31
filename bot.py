@@ -30,7 +30,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(
 logger = logging.getLogger("zoro404_bot")
 
 # IMPORTANT: Set BOT_TOKEN in your hosting environment. Never hard-code a real token.
-BOT_TOKEN = "9211572979:AAH1M4MhW2WgamiisL_CCJDRAOyvRbnRQV0"  # এখানে নিজের আসল BotFather token বসান
+BOT_TOKEN = "PASTE_YOUR_BOT_TOKEN_HERE"  # এখানে নিজের আসল BotFather token বসান
 ADMIN_ID = int(os.getenv("ADMIN_ID", "8524854849"))
 SUPPORT_HANDLE = os.getenv("SUPPORT_HANDLE", "@ZORO_BROTHER").strip()
 WHATSAPP_NUMBER = os.getenv("WHATSAPP_NUMBER", "01778878676").strip()
@@ -380,7 +380,8 @@ def reseller_menu_kb():
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="➕ Add Reseller by ID", callback_data="res_add")],
         [InlineKeyboardButton(text="💰 Set Reseller Price", callback_data="res_setprice")],
-        [InlineKeyboardButton(text="📋 Bulk Price Update", callback_data="res_bulkprice")],
+        [InlineKeyboardButton(text="📋 Bulk Price Update (One Reseller)", callback_data="res_bulkprice")],
+        [InlineKeyboardButton(text="🌐 ALL Resellers Price Update", callback_data="res_allbulkprice")],
         [InlineKeyboardButton(text="➖ Remove Reseller", callback_data="res_remove")],
         [InlineKeyboardButton(text="⬅️ Back to Admin", callback_data="back_adm_panel")],
     ])
@@ -490,6 +491,40 @@ def save_reseller_price_sheet(reseller_id, products):
                 updated += 1
         conn.commit()
     return updated, missing_products, missing_plans
+
+
+def save_reseller_price_sheet_all(products):
+    """Apply the supplied reseller price sheet to every reseller, never to retail prices."""
+    updated, missing_products, missing_plans = 0, [], []
+    with get_conn() as conn:
+        reseller_ids = [r[0] for r in conn.execute("SELECT user_id FROM resellers").fetchall()]
+        for name, category, plans in products:
+            query = "SELECT id FROM products WHERE UPPER(name)=UPPER(?)"
+            params = [name]
+            if category:
+                query += " AND UPPER(REPLACE(COALESCE(category,''),' ', '_'))=UPPER(?)"
+                params.append(category.replace(" ", "_"))
+            product = conn.execute(query, params).fetchone()
+            if not product:
+                missing_products.append(name)
+                continue
+            for duration, price in plans:
+                plan = conn.execute(
+                    "SELECT id FROM plans WHERE product_id=? AND UPPER(duration)=UPPER(?)",
+                    (product["id"], duration),
+                ).fetchone()
+                if not plan:
+                    missing_plans.append(f"{name} — {duration}")
+                    continue
+                for reseller_id in reseller_ids:
+                    conn.execute(
+                        "INSERT INTO reseller_prices(user_id,plan_id,price) VALUES(?,?,?) "
+                        "ON CONFLICT(user_id,plan_id) DO UPDATE SET price=excluded.price",
+                        (reseller_id, plan["id"], price),
+                    )
+                    updated += 1
+        conn.commit()
+    return updated, len(reseller_ids), missing_products, missing_plans
 
 
 def save_products_batch(products):
@@ -626,6 +661,27 @@ async def cb_res_bulkprice(callback: CallbackQuery):
     await callback.answer()
 
 
+@dp.callback_query(F.data == "res_allbulkprice")
+async def cb_res_allbulkprice(callback: CallbackQuery):
+    if callback.from_user.id != ADMIN_ID:
+        return
+    with get_conn() as conn:
+        count = conn.execute("SELECT COUNT(*) FROM resellers").fetchone()[0]
+    if not count:
+        await callback.answer("আগে অন্তত একজন Reseller যোগ করো।", show_alert=True)
+        return
+    admin_states[ADMIN_ID] = {"step": "res_all_bulk_input"}
+    sample = (
+        f"<b>🌐 ALL RESELLERS — BULK PRICE UPDATE</b>\nমোট <b>{count}</b> জন Reseller-এর দাম একসঙ্গে আপডেট হবে।\n\n"
+        "নিচের ফরম্যাটে পুরো প্রাইস লিস্ট পাঠাও:\n\n"
+        "<pre>PRODUCT: ROX MODS LITE\nCATEGORY: ROOT\n1 DAY = 80\n7 DAYS = 250\n14 DAYS = 450\n30 DAYS = 600</pre>\n"
+        "⚠️ Confirm করার পর এই তালিকার মিল থাকা দাম <b>সব Reseller</b>-এর জন্য একইভাবে সেট হবে। সাধারণ কাস্টমারের দাম পরিবর্তন হবে না।\n"
+        "Product-এর নাম, Category এবং Duration Catalog-এর সঙ্গে মিলতে হবে।"
+    )
+    await callback.message.answer(sample, parse_mode="HTML", reply_markup=back_to_admin_kb())
+    await callback.answer()
+
+
 @dp.callback_query(F.data.startswith("resbp_user_"))
 async def cb_resbp_user(callback: CallbackQuery):
     if callback.from_user.id != ADMIN_ID:
@@ -657,6 +713,35 @@ async def cb_resbulk_save(callback: CallbackQuery):
         report += "\n\n❗ Plan পাওয়া যায়নি: " + ", ".join(html.escape(x) for x in missing_plans[:20])
     await callback.message.edit_text(report, parse_mode="HTML", reply_markup=reseller_menu_kb())
     await callback.answer("Bulk update complete")
+
+
+@dp.callback_query(F.data == "resallbulk_save")
+async def cb_resallbulk_save(callback: CallbackQuery):
+    if callback.from_user.id != ADMIN_ID:
+        return
+    state = admin_states.get(ADMIN_ID, {})
+    if state.get("step") != "res_all_bulk_confirm":
+        await callback.answer("এই Preview আর সক্রিয় নেই। আবার শুরু করো।", show_alert=True)
+        return
+    updated, reseller_count, missing_products, missing_plans = save_reseller_price_sheet_all(state["products"])
+    admin_states.pop(ADMIN_ID, None)
+    report = (f"✅ সব <b>{reseller_count}</b> জন Reseller-এর জন্য মোট <b>{updated}</b>টি price entry আপডেট হয়েছে।\n"
+              "সাধারণ কাস্টমারের দাম অপরিবর্তিত আছে।")
+    if missing_products:
+        report += "\n\n❗ Product পাওয়া যায়নি: " + ", ".join(html.escape(x) for x in missing_products[:15])
+    if missing_plans:
+        report += "\n\n❗ Plan পাওয়া যায়নি: " + ", ".join(html.escape(x) for x in missing_plans[:20])
+    await callback.message.edit_text(report, parse_mode="HTML", reply_markup=reseller_menu_kb())
+    await callback.answer("All reseller prices updated")
+
+
+@dp.callback_query(F.data == "resallbulk_cancel")
+async def cb_resallbulk_cancel(callback: CallbackQuery):
+    if callback.from_user.id != ADMIN_ID:
+        return
+    admin_states.pop(ADMIN_ID, None)
+    await callback.message.edit_text("ALL Resellers Bulk Price Update বাতিল হয়েছে।", reply_markup=reseller_menu_kb())
+    await callback.answer()
 
 
 @dp.callback_query(F.data == "resbulk_cancel")
@@ -1092,6 +1177,37 @@ async def handle_all(message: Message):
                         logger.info("Reseller %s was added, but notification could not be delivered (user may not have started the bot).", reseller_id)
             except ValueError:
                 await message.answer("❌ সঠিক Telegram numeric ID পাঠাও।", reply_markup=back_to_admin_kb())
+            return
+
+        if step == "res_all_bulk_input" and text:
+            products, errors = parse_reseller_price_sheet(text)
+            if errors or not products:
+                detail = "\n".join(f"• {html.escape(e)}" for e in errors[:12])
+                await message.answer("❌ Format-এ সমস্যা আছে:\n" + (detail or "কোনো Product পাওয়া যায়নি।") + "\nফরম্যাট ঠিক করে আবার পাঠাও।", parse_mode="HTML", reply_markup=back_to_admin_kb())
+                return
+            preview_lines = []
+            for name, category, plans in products:
+                cat_text = f" [{html.escape(category)}]" if category else ""
+                prices = ", ".join(f"{html.escape(d)}: ৳{price:.0f}" for d, price in plans)
+                preview_lines.append(f"📦 <b>{html.escape(name)}</b>{cat_text}\n   {prices}")
+            with get_conn() as conn:
+                reseller_count = conn.execute("SELECT COUNT(*) FROM resellers").fetchone()[0]
+            state["step"] = "res_all_bulk_confirm"
+            state["products"] = products
+            kb = InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="✅ Confirm: Update ALL Resellers", callback_data="resallbulk_save")],
+                [InlineKeyboardButton(text="❌ Cancel", callback_data="resallbulk_cancel")],
+            ])
+            await message.answer(
+                f"🌐 <b>ALL RESELLERS PREVIEW</b>\nমোট Reseller: <b>{reseller_count}</b>\n\n"
+                + "\n\n".join(preview_lines)
+                + "\n\n⚠️ Confirm করলে এই দাম সব Reseller-এর জন্য একসঙ্গে আপডেট হবে। Retail price অপরিবর্তিত থাকবে।",
+                parse_mode="HTML", reply_markup=kb,
+            )
+            return
+
+        if step == "res_all_bulk_confirm":
+            await message.answer("আগের Preview-এর Confirm অথবা Cancel বাটন চাপো।")
             return
 
         if step == "res_bulk_input" and text:
